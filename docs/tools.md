@@ -15,6 +15,7 @@
 | `canvas_export` | Save the board as `.excalidraw` or `.png` in your project |
 | `canvas_save` | Save a frozen copy of the board to your library, so later chats can find it |
 | `canvas_search` | Find other chats' boards and saved copies, in every folder, by name or the text on them |
+| `canvas_preferences` | List, add, turn on or off, and remove your board preferences (below) |
 | `canvas_guide` | Short guide for the agent on explaining well (layout, colours, sizes) |
 
 Every tool result also tells the agent when you've changed something since its last `canvas_read`.
@@ -33,6 +34,19 @@ Added (2):
 ```
 
 > MCP can't interrupt the agent mid-turn, so after you draw, just tell it to "look at the board", or use **Send to agent** below.
+
+## Board preferences
+
+Tell the agent how you like boards once, and every board follows it. There is one list of preferences for all your boards and projects; each board shows which are on and lets you turn any of them on or off just for that board.
+
+- **Drawing preferences** fix a default for new drawings: font (hand-drawn, normal, monospace), lines (clean, hand-drawn, sketchy), text alignment (left, centred, right; shape labels too), and where labels sit in a shape (top or middle). The server applies them, so they hold even if the agent forgets. Anything the agent sets on purpose still wins, and turning one on or off never restyles what's already drawn. Your own drawing tools in the viewer follow them too.
+- **Instruction preferences** are sentences for the agent, such as "Number the steps of a procedure, with a worked example" or "When I ask from the board what something means, answer in chat". The agent gets them when it opens a board, the first time it touches a board in a chat, after they change, and with every Send to agent.
+
+Press the sliders button on the status pill to see this board's preferences: what's on, what's off, a switch for each, **reset** to go back to the default, and **+ Add a preference**. Or just tell the agent: when you state a new preference it asks whether it's for all boards or only this one, then adds it with `canvas_preferences`.
+
+Shape labels can be left-aligned and at the top (`textAlign`, `verticalAlign`), indentation included, so a box can hold an indented list.
+
+The list lives in `~/.whiteboard-mcp/preferences.json`; each board keeps its own choices in its file.
 
 ## Send to agent
 
