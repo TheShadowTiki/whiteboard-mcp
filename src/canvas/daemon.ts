@@ -17,6 +17,7 @@ import {
   type ApplyResponse,
   type BinaryFile,
   type CanvasMeta,
+  type BoardPreference,
   type Handoff,
   type SavedSummary,
   type ServerAgentMessage,
@@ -25,6 +26,8 @@ import {
   type ViewerRequestType,
 } from '../shared/protocol.js';
 import { HandoffInputError, parseBoards, parseHandoff } from '../shared/handoff.js';
+import { resolvePreferences } from '../shared/preferences.js';
+import { PreferenceStore } from './preferences.js';
 import { loadPrefs, parsePrefs, savePrefs } from './prefs.js';
 import { SavedStore } from './saved.js';
 import { MAX_SEARCH_LIMIT } from './search.js';
@@ -293,6 +296,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const store = new CanvasStore({ dir: join(opts.dir ?? stateDir(), 'canvases'), onError: (err) => log(`flush failed: ${String(err)}`) });
   const saved = new SavedStore({ dir: join(opts.dir ?? stateDir(), 'saved') });
   const prefsFile = statePath('prefs.json', opts.dir ?? stateDir());
+  const preferences = new PreferenceStore(join(opts.dir ?? stateDir(), 'preferences.json'));
   let prefs = loadPrefs(prefsFile);
 
   const viewersByCanvas = new Map<string, Set<Viewer>>();
@@ -329,6 +333,64 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     if (!viewers) return;
     const data = JSON.stringify(msg);
     for (const v of viewers) if (v !== except) send(v, data);
+  }
+
+  /** The board's preferences: the global list with this board's own choices applied. */
+  function boardPreferences(canvasId: string): BoardPreference[] {
+    return resolvePreferences(preferences.list(), store.has(canvasId) ? store.preferenceOverrides(canvasId) : {});
+  }
+
+  /** Tells the viewers of one board, or of every board after a change to the global list. */
+  function pushPreferences(canvasId?: string): void {
+    for (const id of canvasId ? [canvasId] : [...viewersByCanvas.keys()]) broadcast(id, { t: 'preferences', preferences: boardPreferences(id) });
+  }
+
+  function setBoardPreference(canvasId: string, prefId: unknown, active: unknown): BoardPreference[] {
+    if (typeof prefId !== 'string' || !prefId) throw new ValidationError('id must be a preference id');
+    if (active !== null && typeof active !== 'boolean') throw new ValidationError('active must be true, false or null');
+    preferences.get(prefId);
+    store.ensure(canvasId);
+    store.setPreferenceOverride(canvasId, prefId, active);
+    pushPreferences(canvasId);
+    return boardPreferences(canvasId);
+  }
+
+  async function handlePreferences(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    const parts = url.pathname.split('/').slice(3);
+    const method = req.method ?? 'GET';
+    if (parts.length === 0 || (parts.length === 1 && parts[0] === '')) {
+      if (method === 'GET') return sendJson(res, 200, preferences.list());
+      if (method !== 'POST') throw new HttpError(405, 'method_not_allowed');
+      const body = await readJson(req);
+      const { board, ...input } = body;
+      if (board !== undefined && (typeof board !== 'string' || !CANVAS_ID_PATTERN.test(board))) throw new HttpError(400, 'board must be a board id');
+      const added = preferences.add(input);
+      // Added for one board only: on there, off by default elsewhere.
+      if (typeof board === 'string' && !added.everywhere) {
+        store.ensure(board);
+        store.setPreferenceOverride(board, added.id, true);
+      }
+      pushPreferences();
+      return sendJson(res, 200, added);
+    }
+    if (parts.length !== 1) throw new HttpError(404, 'not_found');
+    let id: string;
+    try {
+      id = decodeURIComponent(parts[0]!);
+    } catch {
+      throw new HttpError(400, 'invalid preference id');
+    }
+    if (method === 'PATCH') {
+      const updated = preferences.update(id, await readJson(req));
+      pushPreferences();
+      return sendJson(res, 200, updated);
+    }
+    if (method === 'DELETE') {
+      if (!preferences.remove(id)) throw new NotFoundError(`no preference "${id}"`);
+      pushPreferences();
+      return sendJson(res, 200, { ok: true });
+    }
+    throw new HttpError(405, 'method_not_allowed');
   }
 
   function broadcastApplied(canvasId: string, result: ApplyResponse, actor: Actor, files: unknown, except?: Viewer): ApplyResponse {
@@ -587,6 +649,12 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       case 'DELETE ':
         if (!store.remove(id)) throw new HttpError(404, 'canvas_not_found');
         return sendJson(res, 200, { ok: true });
+      case 'GET preferences':
+        return sendJson(res, 200, boardPreferences(id));
+      case 'POST preferences': {
+        const body = await readJson(req);
+        return sendJson(res, 200, setBoardPreference(id, body.id, body.active === undefined ? null : body.active));
+      }
       case 'POST elements': {
         const body = await readJson(req);
         return sendJson(res, 200, applyAndBroadcast(id, body.elements, parseActor(body.actor, 'agent'), body.files));
@@ -698,6 +766,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       if (!authorized(req, url)) return sendJson(res, 401, { error: 'unauthorized' });
       if (url.pathname === '/api/saved' || url.pathname.startsWith('/api/saved/')) return handleSaved(req, res, url);
       if (url.pathname === '/api/search') return sendJson(res, 200, store.search(...searchParams(req, url)));
+      if (url.pathname === API.preferences || url.pathname.startsWith(`${API.preferences}/`)) return handlePreferences(req, res, url);
       if (url.pathname !== '/api/canvases' && !url.pathname.startsWith('/api/canvases/')) throw new HttpError(404, 'not_found');
       return handleApi(req, res, url);
     }
@@ -762,6 +831,26 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
           prefs = parsePrefs(msg.prefs);
           savePrefs(prefsFile, prefs);
           for (const set of viewersByCanvas.values()) for (const other of set) if (other !== viewer) send(other, { t: 'prefs', prefs });
+          return;
+        }
+        case 'preference':
+          setBoardPreference(viewer.canvasId, msg.id, msg.active);
+          return;
+        case 'addPreference': {
+          const reqId = typeof msg.reqId === 'string' && msg.reqId && msg.reqId.length <= MAX_REQ_ID ? msg.reqId : undefined;
+          if (!reqId) throw new ValidationError(`reqId must be a string of at most ${MAX_REQ_ID} characters`);
+          try {
+            const added = preferences.add(isObject(msg.preference) ? msg.preference : {});
+            if (!added.everywhere) {
+              store.ensure(viewer.canvasId);
+              store.setPreferenceOverride(viewer.canvasId, added.id, true);
+            }
+            send(viewer, { t: 'preferenceAdded', reqId, ok: true, preference: added });
+            pushPreferences();
+          } catch (err) {
+            if (!(err instanceof ValidationError)) throw err;
+            send(viewer, { t: 'preferenceAdded', reqId, ok: false, error: err.message });
+          }
           return;
         }
         case 'handoff': {
@@ -892,6 +981,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       store.ensure(canvasId);
       send(viewer, { t: 'snapshot', canvas: store.snapshot(canvasId, viewers.size) });
       send(viewer, { t: 'prefs', prefs });
+      send(viewer, { t: 'preferences', preferences: boardPreferences(canvasId) });
     } catch (err) {
       log(`snapshot failed: ${String(err)}`);
       return void ws.close(1011, 'snapshot failed');

@@ -1109,3 +1109,68 @@ describe('handoff (Send to agent)', () => {
     expect(snap.body.notes.map((n: { text: string }) => n.text)).toEqual(['Sent to agent: keep me']);
   });
 });
+
+describe('board preferences', () => {
+  it('keeps one global list, each board choosing what is on, and tells its viewers', async () => {
+    const d = await start();
+    const v1 = await viewer(d, 'p1');
+    const v2 = await viewer(d, 'p2');
+    expect((await v1.take('preferences')).preferences).toEqual([]);
+    await v2.take('preferences');
+
+    const font = await apiJson(d, '/api/preferences', { body: { setting: 'font', value: 'normal' } });
+    expect(font.body).toMatchObject({ id: 'normal-font', kind: 'drawing', everywhere: true });
+    expect((await v1.take('preferences')).preferences).toMatchObject([{ id: 'normal-font', active: true }]);
+    await v2.take('preferences');
+
+    // Added from one board only: on there, off elsewhere.
+    const steps = await apiJson(d, '/api/preferences', { body: { text: 'Number the steps', everywhere: false, board: 'p1' } });
+    expect(steps.status).toBe(200);
+    expect((await apiJson(d, '/api/canvases/p1/preferences')).body.map((p: any) => [p.id, p.active])).toEqual([['normal-font', true], ['number-the-steps', true]]);
+    expect((await apiJson(d, '/api/canvases/p2/preferences')).body.map((p: any) => [p.id, p.active])).toEqual([['normal-font', true], ['number-the-steps', false]]);
+
+    // A board turns one off, then follows the default again.
+    const off = await apiJson(d, '/api/canvases/p2/preferences', { body: { id: 'normal-font', active: false } });
+    expect(off.body[0]).toMatchObject({ active: false, override: false });
+    expect((await v2.take('preferences', (m) => m.preferences[0]?.active === false)).preferences[0]!.override).toBe(false);
+    const back = await apiJson(d, '/api/canvases/p2/preferences', { body: { id: 'normal-font', active: null } });
+    expect(back.body[0]).toMatchObject({ active: true });
+    expect(back.body[0].override).toBeUndefined();
+
+    // Changing the default reaches every board.
+    await apiJson(d, '/api/preferences/number-the-steps', { method: 'PATCH', body: { everywhere: true } });
+    expect((await apiJson(d, '/api/canvases/p2/preferences')).body[1]).toMatchObject({ id: 'number-the-steps', active: true });
+    expect((await apiJson(d, '/api/preferences/nope', { method: 'DELETE' })).status).toBe(404);
+    expect((await apiJson(d, '/api/preferences/number-the-steps', { method: 'DELETE' })).status).toBe(200);
+    expect((await apiJson(d, '/api/preferences')).body.map((p: any) => p.id)).toEqual(['normal-font']);
+  });
+
+  it('lets a viewer turn preferences on or off and add them, and rejects bad input', async () => {
+    const d = await start();
+    await apiJson(d, '/api/preferences', { body: { text: 'Answer questions in chat' } });
+    const v = await viewer(d, 'pv');
+    await v.take('preferences');
+    v.send({ t: 'preference', id: 'answer-questions-in-chat', active: false });
+    expect((await v.take('preferences')).preferences[0]).toMatchObject({ active: false, override: false });
+
+    v.send({ t: 'addPreference', reqId: 'a1', preference: { setting: 'textAlign', value: 'left', everywhere: false } });
+    expect(await v.take('preferenceAdded')).toMatchObject({ reqId: 'a1', ok: true, preference: { id: 'left-aligned-text-and-shape-labels', everywhere: false } });
+    expect((await v.take('preferences')).preferences[1]).toMatchObject({ active: true, override: true });
+
+    v.send({ t: 'addPreference', reqId: 'a2', preference: { setting: 'corners', value: 'square' } });
+    expect(await v.take('preferenceAdded')).toMatchObject({ reqId: 'a2', ok: false, error: expect.stringMatching(/setting must be one of/) });
+    v.send({ t: 'preference', id: 'nope', active: true });
+    expect((await v.take('error')).message).toMatch(/no preference/);
+    expect((await apiJson(d, '/api/preferences', { body: { setting: 'font', value: 'comic' } })).status).toBe(400);
+  });
+
+  it('keeps a board’s choices across a restart', async () => {
+    const d = await start();
+    await apiJson(d, '/api/preferences', { body: { text: 'Keep me' } });
+    await apiJson(d, '/api/canvases/pr/preferences', { body: { id: 'keep-me', active: false } });
+    await d.close();
+    daemons.splice(daemons.indexOf(d), 1);
+    const d2 = await start();
+    expect((await apiJson(d2, '/api/canvases/pr/preferences')).body[0]).toMatchObject({ id: 'keep-me', active: false, override: false });
+  });
+});

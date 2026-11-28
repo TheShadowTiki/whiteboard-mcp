@@ -1,4 +1,5 @@
 import { randomInt, randomUUID } from 'node:crypto';
+import { parseOverrides } from '../shared/preferences.js';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -54,6 +55,8 @@ interface CanvasFile {
   elements: ExElement[];
   files: Record<string, BinaryFile>;
   notes: CanvasNote[];
+  /** This board's own preference choices: preference id → on/off. */
+  prefs?: Record<string, boolean>;
 }
 
 interface Canvas {
@@ -66,6 +69,7 @@ interface Canvas {
   elements: Map<string, ExElement>;
   files: Map<string, BinaryFile>;
   notes: CanvasNote[];
+  prefs: Record<string, boolean>;
   log: ChangeRecord[];
   /** The log holds every record with rev > logBase. */
   logBase: number;
@@ -214,7 +218,7 @@ export class CanvasStore {
     let c = this.load(id);
     if (!c) {
       const now = this.now();
-      c = { id, title: title || id, rev: 0, updatedAt: now, elements: new Map(), files: new Map(), notes: [], log: [], logBase: 0, dirty: false, lastAccess: now };
+      c = { id, title: title || id, rev: 0, updatedAt: now, elements: new Map(), files: new Map(), notes: [], prefs: {}, log: [], logBase: 0, dirty: false, lastAccess: now };
       this.canvases.set(id, c);
       this.markDirty(c);
     } else if (title && title !== c.title) {
@@ -228,6 +232,24 @@ export class CanvasStore {
       }
     }
     return this.summary(c);
+  }
+
+  /** This board's own preference choices (preference id → on/off). */
+  preferenceOverrides(id: string): Record<string, boolean> {
+    return { ...this.get(id).prefs };
+  }
+
+  /** Turns a preference on or off for this board; null follows the preference's default again. */
+  setPreferenceOverride(id: string, prefId: string, active: boolean | null): void {
+    const c = this.get(id);
+    if (active === null) {
+      if (!(prefId in c.prefs)) return;
+      delete c.prefs[prefId];
+    } else {
+      if (c.prefs[prefId] === active) return;
+      c.prefs[prefId] = active;
+    }
+    this.markDirty(c);
   }
 
   summaryOf(id: string): CanvasSummary {
@@ -445,12 +467,13 @@ export class CanvasStore {
           elements: new Map(data.elements.map((el) => [el.id, el])),
           files: new Map(Object.entries(data.files)),
           notes: data.notes,
+          prefs: data.prefs ?? {},
           log: [],
           logBase: data.rev,
           dirty: false,
           lastAccess: now,
         }
-      : { id, title: id, rev: 0, updatedAt: now, elements: new Map(), files: new Map(), notes: [], log: [], logBase: 0, dirty: false, lastAccess: now };
+      : { id, title: id, rev: 0, updatedAt: now, elements: new Map(), files: new Map(), notes: [], prefs: {}, log: [], logBase: 0, dirty: false, lastAccess: now };
     if (!data) renameSync(this.filePath(id), join(this.dir, `${id}.corrupt-${now}.json`));
     this.pruneTombstones(c);
     this.canvases.set(id, c);
@@ -482,6 +505,7 @@ export class CanvasStore {
       elements: (raw.elements as unknown[]).filter((el): el is ExElement => !elementProblem(el)),
       files,
       notes,
+      prefs: parseOverrides(raw.prefs),
     };
   }
 
@@ -503,6 +527,7 @@ export class CanvasStore {
       elements: [...c.elements.values()],
       files: Object.fromEntries(c.files),
       notes: c.notes,
+      ...(Object.keys(c.prefs).length ? { prefs: c.prefs } : {}),
     };
     const file = this.filePath(c.id);
     const tmp = `${file}.tmp-${process.pid}`;

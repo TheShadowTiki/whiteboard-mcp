@@ -181,6 +181,43 @@ export interface Handoff {
   text?: string;
 }
 
+/**
+ * Board preferences: one global list, each preference on for every board by default (`everywhere`) or only
+ * where a board turns it on. `drawing` ones are applied by the server as defaults for new elements;
+ * `instruction` ones are handed to the agent to follow.
+ */
+export type PreferenceKind = 'drawing' | 'instruction';
+export type PreferenceSetting = 'font' | 'roughness' | 'textAlign' | 'verticalAlign';
+
+export interface Preference {
+  id: string;
+  kind: PreferenceKind;
+  /** What it says, as shown to the human and the agent. */
+  text: string;
+  /** Drawing preferences: the setting and its value. */
+  setting?: PreferenceSetting;
+  value?: string;
+  /** On for every board unless a board turns it off. */
+  everywhere: boolean;
+  created: number;
+}
+
+export interface NewPreference {
+  kind?: PreferenceKind;
+  text?: string;
+  setting?: PreferenceSetting;
+  value?: string;
+  /** For every board (default), or only the board it was added from. */
+  everywhere?: boolean;
+}
+
+/** A preference as it stands on one board. */
+export interface BoardPreference extends Preference {
+  active: boolean;
+  /** The board's own choice; absent when it follows `everywhere`. */
+  override?: boolean;
+}
+
 /** `agent`: an agent session got it; `note`: no session could take it, so it was kept as a note on the board. */
 export type HandoffResult = 'agent' | 'note';
 
@@ -196,6 +233,11 @@ export type ServerMessage =
   /** Answers this viewer's own `save`. */
   | { t: 'saved'; ok: true; saved: SavedSummary }
   | { t: 'saved'; ok: false; error: string }
+  /** This board's preferences, on connect and whenever the list or the board's choices change. */
+  | { t: 'preferences'; preferences: BoardPreference[] }
+  /** Answers this viewer's own `addPreference`. */
+  | { t: 'preferenceAdded'; reqId: string; ok: true; preference: Preference }
+  | { t: 'preferenceAdded'; reqId: string; ok: false; error: string }
   /** Answers this viewer's own `handoff`. */
   | { t: 'handoff'; reqId: string; ok: true; result: HandoffResult }
   | { t: 'handoff'; reqId: string; ok: false; error: string }
@@ -211,6 +253,10 @@ export type ClientMessage =
   | { t: 'visible'; visible: boolean }
   /** Saves the user's viewer settings and passes them to every other viewer. */
   | { t: 'prefs'; prefs: ViewerPrefs }
+    /** Turns a preference on or off for this board; null follows its default again. */
+  | { t: 'preference'; id: string; active: boolean | null }
+  /** Adds a preference, for every board or only this one. Answered with `preferenceAdded`. */
+  | { t: 'addPreference'; reqId: string; preference: NewPreference }
   /** "Send to agent": goes to the agent session on this board, else becomes a note. Answered with `handoff`. */
   | ({ t: 'handoff'; reqId: string } & Handoff);
 
@@ -270,6 +316,12 @@ export const API = {
   search: (q = '', workspace = '', limit?: number) => `/api/search?${new URLSearchParams({ q, workspace, ...(limit ? { limit: String(limit) } : {}) })}`,
   hostWs: '/ws/host',
   agentWs: '/ws/agent',
+  /** The global list: GET, POST a NewPreference. */
+  preferences: '/api/preferences',
+  /** One preference: PATCH `{ everywhere?, text? }`, DELETE. */
+  preference: (id: string) => `/api/preferences/${encodeURIComponent(id)}`,
+  /** A board's preferences: GET; POST `{ id, active }` (null follows the default again). */
+  boardPreferences: (id: string) => `/api/canvases/${encodeURIComponent(id)}/preferences`,
   /**
    * A board's viewer page. Self-contained (no query needed), and the page loads its assets, fonts and
    * socket (`ws`) relative to it, so it also works behind a proxy that mounts it under another path.
