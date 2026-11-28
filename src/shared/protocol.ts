@@ -144,6 +144,8 @@ export interface MermaidPayload {
   definition: string;
   x?: number;
   y?: number;
+  /** The board's drawing preferences, applied to the converted elements. */
+  defaults?: { fontFamily?: string | number; roughness?: number; textAlign?: string; verticalAlign?: string };
 }
 /** The viewer converts, then applies the elements itself (sending them as an `elements` message with actor agent). */
 export interface MermaidResult {

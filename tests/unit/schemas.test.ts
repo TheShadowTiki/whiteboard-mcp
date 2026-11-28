@@ -3,7 +3,7 @@ import { validate, stripNulls, type Schema } from '../../src/mcp/schema.js';
 import { TOOLS, toolList } from '../../src/mcp/tools.js';
 import { ELEMENT_SPEC_FIELDS } from '../../src/shared/elements.js';
 
-const TOOL_NAMES = ['canvas_open', 'canvas_read', 'canvas_draw', 'canvas_image', 'canvas_delete', 'canvas_focus', 'canvas_screenshot', 'canvas_mermaid', 'canvas_export', 'canvas_save', 'canvas_search', 'canvas_guide'];
+const TOOL_NAMES = ['canvas_open', 'canvas_read', 'canvas_draw', 'canvas_image', 'canvas_delete', 'canvas_focus', 'canvas_screenshot', 'canvas_mermaid', 'canvas_export', 'canvas_save', 'canvas_search', 'canvas_preferences', 'canvas_guide'];
 const ALLOWED_KEYS = new Set(['type', 'description', 'properties', 'required', 'items', 'enum', 'maxItems', 'additionalProperties']);
 const TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean']);
 
@@ -28,7 +28,7 @@ function portabilityProblems(schema: unknown, path: string): string[] {
 }
 
 describe('tool schemas', () => {
-  it('lists exactly the twelve tools', () => {
+  it('lists exactly the thirteen tools', () => {
     expect(TOOLS.map((t) => t.name)).toEqual(TOOL_NAMES);
   });
 
@@ -54,11 +54,11 @@ describe('tool schemas', () => {
     for (const [schema, re] of bad) expect(portabilityProblems(schema, 's').join('\n')).toMatch(re);
   });
 
-  // Fork: 8 KB (upstream 7 KB): 7.5 KB made room for canvas_image (the list was at 7,098 bytes), and
-  // region on canvas_read/canvas_screenshot ("Send to agent") took it past that (it was at 7,673).
-  it('keep tools/list under 8 KB', () => {
+  // Fork: 9 KB (upstream 7 KB): 7.5 KB made room for canvas_image (the list was at 7,098 bytes), 8 KB for
+  // region on canvas_read/canvas_screenshot (7,673), 9 KB for canvas_preferences and verticalAlign (8,119).
+  it('keep tools/list under 9 KB', () => {
     const size = Buffer.byteLength(JSON.stringify({ tools: toolList() }));
-    expect(size).toBeLessThan(8 * 1024);
+    expect(size).toBeLessThan(9 * 1024);
   });
 
   it('describe every tool and every top-level property', () => {
@@ -92,6 +92,7 @@ describe('tool schemas', () => {
       canvas_image: ['path'],
       canvas_save: [],
       canvas_search: [],
+      canvas_preferences: [],
       canvas_guide: [],
     });
   });

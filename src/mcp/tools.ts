@@ -6,8 +6,9 @@ import { CanvasClient, CanvasError } from '../canvas/client.js';
 import { describeChanges, describeScene } from '../shared/describe.js';
 import { ELEMENT_SPEC_FIELDS, buildElements, buildImage, deleteElements, type ElementSpec } from '../shared/elements.js';
 import { HandoffInputError, idsInRegion, parseRegion, resolveIds } from '../shared/handoff.js';
+import { PREFERENCE_SETTING_NAMES, describePreferences, drawDefaults, preferencesKey } from '../shared/preferences.js';
 import { fitSize, imageInfo } from '../shared/image.js';
-import type { CanvasSummary, ChangesResponse, ExElement, MermaidResult, Region, SavedSummary, ScreenshotResult } from '../shared/protocol.js';
+import type { BoardPreference, CanvasSummary, ChangesResponse, ExElement, MermaidResult, Region, SavedSummary, ScreenshotResult } from '../shared/protocol.js';
 import { editorWindow, type EditorWindow } from './editor.js';
 import { closestBoards, findBoard, whereFrom } from './find.js';
 import { GUIDE } from './guide.js';
@@ -46,6 +47,8 @@ export class ToolContext {
   app = false;
   /** Set when the agent app can be woken from the board ("Send to agent"); told which board each chat uses. */
   link?: { used(chat: string, board: string): void };
+  /** What each chat was last told about each board's preferences (chat + board → fingerprint). */
+  readonly preferencesShown = new Map<string, string>();
 
   private window?: Promise<EditorWindow>;
 
@@ -81,7 +84,24 @@ const IN_APP_BROWSER = 'your in-app browser or preview tool (not an external bro
 const SHOWN_BESIDE = 'Shown to the human beside the chat.';
 const SHOW_WAIT_MS = 8000;
 export class ChatContext {
+  /** The board this tool call worked on, if any. */
+  touched?: string;
+
   constructor(private readonly base: ToolContext, readonly chat: string) {}
+
+  /**
+   * The board's preferences for the agent: always with `force` (canvas_open), else only when this chat
+   * hasn't been told them yet or they changed since; '' when there is nothing new to say.
+   */
+  async preferencesNote(board: string, force = false): Promise<string> {
+    const prefs = await boardPreferences(await this.connect(), board);
+    const key = `${this.chat}\0${board}`;
+    const was = this.base.preferencesShown.get(key);
+    const now = preferencesKey(prefs);
+    if (!force && was === now) return '';
+    this.base.preferencesShown.set(key, now);
+    return describePreferences(prefs) || (was ? 'Board preferences: none are on for this board now.' : '');
+  }
 
   get session(): Session {
     return this.base.session;
@@ -104,6 +124,7 @@ export class ChatContext {
       this.base.titles.set(ref.id, summary.title === ref.id ? '' : summary.title);
     }
     this.base.link?.used(this.chat, ref.id);
+    this.touched = ref.id;
     return { client, ref: { id: ref.id, title: this.base.titles.get(ref.id) ?? '' } };
   }
 
@@ -383,11 +404,33 @@ async function findLiveBoard(client: CanvasClient, all: CanvasSummary[], wanted:
   throw new ToolError(`No board called "${wanted}" in any folder.${closest.length ? ` Closest, open one by id: ${closest.join('; ')}.` : ''}`);
 }
 
+/** The board's preferences; none when the daemon is older and has no preferences yet. */
+async function boardPreferences(client: CanvasClient, board: string): Promise<BoardPreference[]> {
+  try {
+    return await client.boardPreferences(board);
+  } catch (err) {
+    if (err instanceof CanvasError && err.status === 404) return [];
+    throw err;
+  }
+}
+
 async function drawOnce(client: CanvasClient, ref: CanvasRef, specs: ElementSpec[]) {
-  const snap = await client.snapshot(ref.id);
-  const built = buildElements(specs, snap.elements);
+  const [snap, prefs] = await Promise.all([client.snapshot(ref.id), boardPreferences(client, ref.id)]);
+  const built = buildElements(specs, snap.elements, { defaults: drawDefaults(prefs) });
   const res = await client.apply(ref.id, built.elements, { actor: 'agent' });
   return { snap, built, res };
+}
+
+const ASK_SCOPE = 'When the human states a new preference for how boards should look or how you should work on them, ask whether it is for all boards or just this one, then canvas_preferences add.';
+
+function preferenceLines(prefs: BoardPreference[]): string {
+  if (!prefs.length) return 'No preferences yet.';
+  return prefs
+    .map((p) => {
+      const where = p.override === undefined ? (p.everywhere ? 'default on' : 'default off') : 'set on this board';
+      return `- [${p.id}] ${p.active ? 'ON ' : 'off'} (${where}) ${p.kind === 'drawing' ? `drawing ${p.setting}=${p.value}: ` : ''}${p.text}`;
+    })
+    .join('\n');
 }
 
 export const TOOLS: Tool[] = [
@@ -440,6 +483,8 @@ export const TOOLS: Tool[] = [
         snap.elements.length ? describeScene(snap.elements, { maxElements: 12 }) : 'The board is empty.',
         others.length > 0 && `Other boards in this workspace (open one with board): ${others.map((b) => `${b.title === b.id ? '(untitled)' : b.title} [${b.id}, ${b.elementCount} el]`).join('; ')}`,
         !mine && 'Drawing now changes that board; canvas_open {board:"own"} switches back to this chat\'s board.',
+        await ctx.preferencesNote(ref.id, true),
+        ASK_SCOPE,
       );
       return summary;
     },
@@ -596,7 +641,9 @@ export const TOOLS: Tool[] = [
     description: 'Convert a Mermaid definition (flowchart, sequence, class…) into editable elements on the board.',
     inputSchema: obj({ definition: str('Mermaid source'), x: num('Left edge'), y: num('Top edge') }, ['definition']),
     async run(args, ctx) {
-      const { result, ref, client } = await viewerRequest<MermaidResult>(ctx, 'mermaid', { definition: args.definition, x: args.x, y: args.y }, 30_000);
+      const board = (await ctx.canvas()).ref.id;
+      const defaults = drawDefaults(await boardPreferences(await ctx.connect(), board));
+      const { result, ref, client } = await viewerRequest<MermaidResult>(ctx, 'mermaid', { definition: args.definition, x: args.x, y: args.y, defaults }, 30_000);
       const snap = await client.snapshot(ref.id);
       return text(`Created ${plural(result.ids.length, 'element')} from mermaid.`, result.ids.length > 0 && describeScene(snap.elements, { ids: result.ids }));
     },
@@ -656,6 +703,55 @@ export const TOOLS: Tool[] = [
     },
   },
   {
+    name: 'canvas_preferences',
+    description: "The human's board preferences: list, add (ask first: all boards or this one?), set on/off, remove. Drawing ones apply by themselves; follow the rest.",
+    inputSchema: obj({
+      action: { type: 'string', enum: ['list', 'add', 'set', 'remove'], description: 'Default list' },
+      text: str('add: the preference'),
+      setting: { type: 'string', enum: PREFERENCE_SETTING_NAMES, description: 'add: a drawing default' },
+      value: str('add: its value'),
+      scope: { type: 'string', enum: ['all', 'board'], description: 'add/set: all boards or this one' },
+      id: str('set/remove'),
+      active: bool('set: on/off; omit to follow the default'),
+    }),
+    async run(args, ctx) {
+      const { client, ref } = await ctx.canvas();
+      const action = (args.action as string | undefined) ?? 'list';
+      const scope = args.scope as 'all' | 'board' | undefined;
+      const id = args.id as string | undefined;
+      let done = '';
+      if (action === 'add') {
+        if (!scope) throw new ToolError('Ask the human whether this preference is for all boards or just this one, then pass scope "all" or "board".');
+        const added = await client.addPreference({
+          ...(args.text !== undefined ? { text: args.text as string } : {}),
+          ...(args.setting !== undefined ? { setting: args.setting as never, value: args.value as string } : {}),
+          everywhere: scope === 'all',
+          board: ref.id,
+        });
+        done = `Added [${added.id}] ${scope === 'all' ? 'for every board' : 'for this board only'}.`;
+      } else if (action === 'set') {
+        if (!id) throw new ToolError('set needs id (see canvas_preferences list).');
+        if (scope === 'all') {
+          if (typeof args.active !== 'boolean') throw new ToolError('set with scope "all" needs active true or false.');
+          await client.updatePreference(id, { everywhere: args.active });
+          done = `[${id}] is now ${args.active ? 'on' : 'off'} by default; boards that chose otherwise keep their choice.`;
+        } else {
+          const active = typeof args.active === 'boolean' ? args.active : null;
+          await client.setBoardPreference(ref.id, id, active);
+          done = active === null ? `[${id}] follows its default on this board again.` : `[${id}] is ${active ? 'on' : 'off'} for this board.`;
+        }
+      } else if (action === 'remove') {
+        if (!id) throw new ToolError('remove needs id (see canvas_preferences list).');
+        await client.removePreference(id);
+        done = `Removed [${id}] from every board.`;
+      } else if (action !== 'list') throw new ToolError('action must be list, add, set or remove.');
+      const prefs = await boardPreferences(client, ref.id);
+      // The agent sees the whole list here; don't repeat it on its next tool call.
+      await ctx.preferencesNote(ref.id, true);
+      return text(done, `Preferences on ${boardName(ref)} [${ref.id}]:`, preferenceLines(prefs));
+    },
+  },
+  {
     name: 'canvas_guide',
     description: 'How to explain well on this canvas: layout, sizes, colours, the live explain loop. Read once before your first drawing.',
     inputSchema: obj({}),
@@ -696,6 +792,14 @@ export async function callTool(tool: Tool, rawArgs: unknown, base: ToolContext, 
   } catch (err) {
     debug(`${tool.name} failed: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
     result = { content: [{ type: 'text', text: errorText(err) }], isError: true };
+  }
+  if (ctx.touched && tool.name !== 'canvas_preferences') {
+    try {
+      const note = await ctx.preferencesNote(ctx.touched);
+      if (note) result.content.push({ type: 'text', text: note });
+    } catch (err) {
+      debug(`preferences failed: ${String(err)}`);
+    }
   }
   if (!tool.quiet) {
     try {

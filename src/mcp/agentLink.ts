@@ -136,8 +136,8 @@ export class AgentLink {
         at: typeof msg.at === 'number' ? msg.at : Date.now(),
         ...parseHandoff(msg),
       };
-      const snap = await withTimeout(client.snapshot(handoff.canvasId), SNAPSHOT_TIMEOUT_MS, 'reading the board');
-      await (this.opts.deliver ?? deliverToInbox)(this.opts.inbox, formatHandoff(handoff, snap.elements));
+      const [snap, prefs] = await withTimeout(Promise.all([client.snapshot(handoff.canvasId), client.boardPreferences(handoff.canvasId).catch(() => [])]), SNAPSHOT_TIMEOUT_MS, 'reading the board');
+      await (this.opts.deliver ?? deliverToInbox)(this.opts.inbox, formatHandoff(handoff, snap.elements, prefs));
       this.send({ t: 'delivered', reqId, ok: true });
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);

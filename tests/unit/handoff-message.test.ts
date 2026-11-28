@@ -69,3 +69,17 @@ describe('formatHandoff', () => {
     expect(text).toContain('Nothing selected.');
   });
 });
+
+describe('formatHandoff with preferences', () => {
+  it('lists the active instruction preferences, not drawing ones or ones that are off', () => {
+    const prefs = [
+      { id: 'chat', kind: 'instruction' as const, text: 'Answer questions in chat; leave the board alone', everywhere: true, created: 1, active: true },
+      { id: 'off', kind: 'instruction' as const, text: 'Never shown', everywhere: false, created: 2, active: false },
+      { id: 'font', kind: 'drawing' as const, text: 'normal font', setting: 'font' as const, value: 'normal', everywhere: true, created: 3, active: true },
+    ];
+    const text = formatHandoff(msg({ point: { x: 0, y: 0 } }), scene(), prefs);
+    expect(text).toContain("The human's preferences for this board:\n- Answer questions in chat; leave the board alone");
+    expect(text).not.toContain('Never shown');
+    expect(text).not.toContain('normal font');
+  });
+});

@@ -113,13 +113,13 @@ describe('MCP server over stdio (SDK client)', () => {
     client = await connect();
   });
 
-  it('negotiates and lists the twelve tools', async () => {
+  it('negotiates and lists the thirteen tools', async () => {
     expect(client.getServerVersion()?.name).toBe('whiteboard-mcp');
     expect(client.getInstructions()?.length).toBeLessThanOrEqual(700);
     expect(client.getInstructions()).toContain('open the exact board URL they give you, path included, in your in-app browser or preview tool');
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual(
-      ['canvas_delete', 'canvas_draw', 'canvas_export', 'canvas_focus', 'canvas_guide', 'canvas_image', 'canvas_mermaid', 'canvas_open', 'canvas_read', 'canvas_save', 'canvas_screenshot', 'canvas_search'].sort(),
+      ['canvas_delete', 'canvas_draw', 'canvas_export', 'canvas_focus', 'canvas_guide', 'canvas_image', 'canvas_mermaid', 'canvas_open', 'canvas_preferences', 'canvas_read', 'canvas_save', 'canvas_screenshot', 'canvas_search'].sort(),
     );
   });
 
@@ -747,7 +747,7 @@ describe('daemon start when the agent app connects', () => {
     writeFileSync(hang, 'setTimeout(() => {}, 4000);\n');
     const started = Date.now();
     const client = await connect({ env: await isolated({ WHITEBOARD_ENTRY: hang }) });
-    expect((await client.listTools()).tools).toHaveLength(12);
+    expect((await client.listTools()).tools).toHaveLength(13);
     expect(Date.now() - started).toBeLessThan(5000);
   });
 
@@ -755,7 +755,7 @@ describe('daemon start when the agent app connects', () => {
     const e = await isolated({ WHITEBOARD_ENTRY: eperm });
     const client = await connect({ env: e });
     await until(() => readLog(e.WHITEBOARD_HOME).includes('listen failed'));
-    expect((await client.listTools()).tools).toHaveLength(12);
+    expect((await client.listTools()).tools).toHaveLength(13);
     const { text, result } = await call(client, 'canvas_open', { title: 'Sandboxed' });
     expect(result.isError).toBe(true);
     expect(text).toMatch(/not permitted here, probably a sandbox/);
@@ -868,5 +868,72 @@ describe('region on canvas_read', () => {
     const bad = await call(client, 'canvas_read', { region: { x: 0, y: 0, width: -1, height: 5 } });
     expect(bad.result.isError).toBe(true);
     expect(bad.text).toMatch(/positive/);
+  });
+});
+
+describe('board preferences for the agent', () => {
+  async function restJson(method: string, path: string, body?: unknown): Promise<any> {
+    const { port, token } = daemon();
+    const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return res.json();
+  }
+
+  it('applies drawing preferences, tells the agent the rest, and asks before adding', async () => {
+    const client = await connect({ env: { WHITEBOARD_CHAT_ID: 'prefs-1' } });
+    const board = boardId((await call(client, 'canvas_open', { title: 'Prefs board', open: false })).text);
+
+    // The agent must ask the human first.
+    const unscoped = await call(client, 'canvas_preferences', { action: 'add', setting: 'font', value: 'normal' });
+    expect(unscoped.result.isError).toBe(true);
+    expect(unscoped.text).toMatch(/Ask the human whether this preference is for all boards or just this one/);
+
+    const font = await call(client, 'canvas_preferences', { action: 'add', setting: 'font', value: 'normal', scope: 'all' });
+    expect(font.text).toContain('Added [normal-font] for every board.');
+    expect(font.text).toMatch(/\[normal-font\] ON {2}\(default on\) drawing font=normal: normal font/);
+    await call(client, 'canvas_preferences', { action: 'add', setting: 'textAlign', value: 'left', scope: 'board' });
+    await call(client, 'canvas_preferences', { action: 'add', setting: 'verticalAlign', value: 'top', scope: 'board' });
+    const steps = await call(client, 'canvas_preferences', { action: 'add', text: 'Number every step', scope: 'board' });
+    expect(steps.text).toMatch(/\[number-every-step\] ON {2}\(set on this board\)/);
+
+    // Drawing preferences hold without the agent asking for them; its own values still win.
+    await call(client, 'canvas_draw', { elements: [{ id: 'box', type: 'rectangle', x: 0, y: 0, width: 300, height: 120, label: 'Steps:\n  1. one' }, { id: 'hand', type: 'text', text: 'sketch', fontFamily: 'hand', x: 0, y: 300 }] });
+    const snap = (await (await fetch(`http://127.0.0.1:${daemon().port}/api/canvases/${board}`, { headers: { Authorization: `Bearer ${daemon().token}` } })).json()) as { elements: any[] };
+    const label = snap.elements.find((e) => e.containerId === 'box');
+    expect([label.fontFamily, label.textAlign, label.verticalAlign, label.x, label.y]).toEqual([6, 'left', 'top', 5, 5]);
+    expect(snap.elements.find((e) => e.id === 'hand').fontFamily).toBe(5);
+
+    // canvas_open always shows them, with the reminder to ask about new ones.
+    const reopened = await call(client, 'canvas_open', { open: false });
+    expect(reopened.text).toContain('Board preferences (the human set these; canvas_preferences lists and changes them):');
+    expect(reopened.text).toContain('- Number every step [number-every-step]');
+    expect(reopened.text).toContain('ask whether it is for all boards or just this one');
+
+    // Turned off for this board only, then by default.
+    expect((await call(client, 'canvas_preferences', { action: 'set', id: 'number-every-step', active: false, scope: 'board' })).text).toContain('[number-every-step] is off for this board.');
+    expect((await call(client, 'canvas_preferences', { action: 'set', id: 'normal-font', active: false, scope: 'all' })).text).toMatch(/\[normal-font\] off \(default off\)/);
+    expect((await call(client, 'canvas_preferences', { action: 'set', id: 'number-every-step', scope: 'board' })).text).toContain('follows its default on this board again');
+    const removed = (await call(client, 'canvas_preferences', { action: 'remove', id: 'number-every-step' })).text;
+    expect(removed).toContain('Removed [number-every-step] from every board.');
+    expect(removed).not.toContain('- [number-every-step]');
+    for (const id of ['normal-font', 'left-aligned-text-and-shape-labels', 'shape-labels-at-the-top']) await call(client, 'canvas_preferences', { action: 'remove', id });
+  });
+
+  it('tells a chat once when the human changes the preferences from the board', async () => {
+    const client = await connect({ env: { WHITEBOARD_CHAT_ID: 'prefs-2' } });
+    const board = boardId((await call(client, 'canvas_open', { title: 'Prefs notice', open: false })).text);
+    await call(client, 'canvas_draw', { elements: [{ id: 'a', type: 'rectangle', x: 0, y: 0 }] });
+    // The human adds one in the viewer, for this board only.
+    await restJson('POST', '/api/preferences', { text: 'Answer questions in chat', everywhere: false, board });
+    const next = await call(client, 'canvas_draw', { elements: [{ id: 'b', type: 'rectangle', x: 300, y: 0 }] });
+    expect(next.text).toContain('- Answer questions in chat [answer-questions-in-chat]');
+    const after = await call(client, 'canvas_draw', { elements: [{ id: 'c', type: 'rectangle', x: 600, y: 0 }] });
+    expect(after.text).not.toContain('Board preferences');
+    await restJson('POST', `/api/canvases/${board}/preferences`, { id: 'answer-questions-in-chat', active: false });
+    expect((await call(client, 'canvas_read')).text).toContain('Board preferences: none are on for this board now.');
+    await restJson('DELETE', '/api/preferences/answer-questions-in-chat');
   });
 });

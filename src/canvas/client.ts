@@ -7,6 +7,7 @@ import {
   type Actor,
   type ApplyResponse,
   type BinaryFile,
+  type BoardPreference,
   type CanvasMeta,
   type CanvasNote,
   type CanvasSearchHit,
@@ -14,6 +15,8 @@ import {
   type CanvasSummary,
   type ChangesResponse,
   type ExElement,
+  type NewPreference,
+  type Preference,
   type SavedSummary,
   type ShowRequest,
   type ViewerRequestType,
@@ -188,6 +191,34 @@ export class CanvasClient {
 
   changes(id: string, since: number): Promise<ChangesResponse> {
     return this.call('GET', API.changes(id, since));
+  }
+
+  /** The global preference list. */
+  preferences(): Promise<Preference[]> {
+    return this.call('GET', API.preferences);
+  }
+
+  /** Adds a preference; with `board` and everywhere:false, it is on for that board only. */
+  addPreference(input: NewPreference & { board?: string }): Promise<Preference> {
+    return this.call('POST', API.preferences, input);
+  }
+
+  updatePreference(id: string, patch: { everywhere?: boolean; text?: string }): Promise<Preference> {
+    return this.call('PATCH', API.preference(id), patch);
+  }
+
+  async removePreference(id: string): Promise<void> {
+    await this.call('DELETE', API.preference(id));
+  }
+
+  /** The board's preferences: the global list with its own choices applied. */
+  boardPreferences(id: string): Promise<BoardPreference[]> {
+    return this.call('GET', API.boardPreferences(id));
+  }
+
+  /** Turns a preference on or off for a board; null follows its default again. */
+  setBoardPreference(id: string, prefId: string, active: boolean | null): Promise<BoardPreference[]> {
+    return this.call('POST', API.boardPreferences(id), { id: prefId, active });
   }
 
   addNote(id: string, text: string): Promise<CanvasNote> {

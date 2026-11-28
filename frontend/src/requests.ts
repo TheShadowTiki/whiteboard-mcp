@@ -18,6 +18,7 @@ const MAX_SIDE = 1600;
 const MAX_SCALE = 4;
 const MAX_CANVAS_SIDE = 8192;
 const MERMAID_GAP = 80;
+const MERMAID_FONTS: Record<string, number> = { hand: 5, normal: 6, code: 8 };
 
 const obj = <T>(payload: unknown): Partial<T> => (payload && typeof payload === 'object' ? (payload as Partial<T>) : {});
 
@@ -140,8 +141,16 @@ async function mermaid(ctx: RequestContext, payload: unknown): Promise<MermaidRe
   const anchor = existing.length ? { x: ex2 + MERMAID_GAP, y: ey1 } : { x: x1, y: y1 };
   const dx = (typeof p.x === 'number' ? p.x : anchor.x) - x1;
   const dy = (typeof p.y === 'number' ? p.y : anchor.y) - y1;
+  // The board's drawing preferences: font and line style. Alignment stays Mermaid's, which placed the labels.
+  const d = p.defaults ?? {};
+  const font = typeof d.fontFamily === 'number' ? d.fontFamily : MERMAID_FONTS[String(d.fontFamily)];
+  const roughness = typeof d.roughness === 'number' && [0, 1, 2].includes(d.roughness) ? d.roughness : undefined;
+  const styled = (el: ExcalidrawElement) => ({
+    ...(roughness !== undefined && el.type !== 'text' ? { roughness } : {}),
+    ...(font !== undefined && el.type === 'text' ? { fontFamily: font } : {}),
+  });
   // Indices are reassigned after the existing scene so the diagram lands on top.
-  const placed = converted.map((el) => ({ ...el, x: el.x + dx, y: el.y + dy, index: null }) as unknown as ExcalidrawElement);
+  const placed = converted.map((el) => ({ ...el, ...styled(el), x: el.x + dx, y: el.y + dy, index: null }) as unknown as ExcalidrawElement);
   ctx.appendAsAgent(placed, files ?? {});
   return { ids: placed.map((el) => el.id) };
 }
