@@ -1,7 +1,7 @@
 import { CaptureUpdateAction, FONT_FAMILY, restoreElements } from '@excalidraw/excalidraw';
 import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types';
 import type { BinaryFileData, BinaryFiles, ExcalidrawImperativeAPI } from '@excalidraw/excalidraw/types';
-import type { Actor, BinaryFile, CanvasSnapshot, ExElement, Handoff, HandoffResult, SavedSummary, ServerMessage, ViewerPrefs, ViewerRequestType } from '../../src/shared/protocol';
+import type { Actor, BinaryFile, BoardPreference, CanvasSnapshot, ExElement, Handoff, HandoffResult, NewPreference, Preference, SavedSummary, ServerMessage, ViewerPrefs, ViewerRequestType } from '../../src/shared/protocol';
 import { connect, type LinkStatus } from './connection';
 import { pulseHighlight } from './highlight';
 import { handleRequest, type RequestContext } from './requests';
@@ -16,6 +16,8 @@ export interface LiveEvents {
   title(title: string): void;
   /** The user's viewer settings, on connect and when another viewer changes them. */
   prefs(prefs: ViewerPrefs): void;
+  /** This board's preferences, on connect and after every change. */
+  preferences(list: BoardPreference[]): void;
   dark(): boolean;
   /** Synced through the daemon's own address because the page's failed; local edits have left the page. */
   fellBack(): void;
@@ -27,6 +29,10 @@ export interface Live {
   save(name: string): Promise<SavedSummary>;
   /** Saves the user's viewer settings for every viewer; false when offline. */
   setPrefs(prefs: ViewerPrefs): boolean;
+  /** Turns a preference on or off for this board (null: follow its default); false when offline. */
+  setPreference(id: string, active: boolean | null): boolean;
+  /** Adds a preference, for every board or only this one. */
+  addPreference(preference: NewPreference): Promise<Preference>;
   /** "Send to agent": edits not sent yet go first, so the agent sees them. Resolves with where it went. */
   handoff(h: Handoff): Promise<HandoffResult>;
   stop(): void;
@@ -88,6 +94,18 @@ export function startLive(api: ExcalidrawImperativeAPI, wsUrls: string[], ev: Li
   };
   const failHandoffs = (error: string) => {
     for (const reqId of [...pendingHandoffs.keys()]) settleHandoff(reqId, { error });
+  };
+  const pendingAdds = new Map<string, { resolve(p: Preference): void; reject(err: Error): void; timer: ReturnType<typeof setTimeout> }>();
+  const settleAdd = (reqId: string, outcome: { preference: Preference } | { error: string }) => {
+    const p = pendingAdds.get(reqId);
+    if (!p) return;
+    pendingAdds.delete(reqId);
+    clearTimeout(p.timer);
+    if ('preference' in outcome) p.resolve(outcome.preference);
+    else p.reject(new Error(outcome.error));
+  };
+  const failAdds = (error: string) => {
+    for (const reqId of [...pendingAdds.keys()]) settleAdd(reqId, { error });
   };
 
   const settleSave = (outcome: { saved: SavedSummary } | { error: string }) => {
@@ -203,6 +221,10 @@ export function startLive(api: ExcalidrawImperativeAPI, wsUrls: string[], ev: Li
         return settleSave(msg.ok ? { saved: msg.saved } : { error: msg.error });
       case 'handoff':
         return settleHandoff(msg.reqId, msg.ok ? { result: msg.result } : { error: msg.error });
+      case 'preferences':
+        return ev.preferences(msg.preferences);
+      case 'preferenceAdded':
+        return settleAdd(msg.reqId, msg.ok ? { preference: msg.preference } : { error: msg.error });
       case 'error':
         return console.warn('[whiteboard-mcp] daemon:', msg.message);
     }
@@ -213,6 +235,7 @@ export function startLive(api: ExcalidrawImperativeAPI, wsUrls: string[], ev: Li
       synced = false;
       settleSave({ error: 'connection lost' });
       failHandoffs('connection lost');
+      failAdds('connection lost');
     }
     ev.status(status);
   });
@@ -243,6 +266,15 @@ export function startLive(api: ExcalidrawImperativeAPI, wsUrls: string[], ev: Li
         if (!conn.send({ t: 'save', name })) settleSave({ error: 'offline' });
       });
     },
+    setPreference: (id, active) => conn.send({ t: 'preference', id, active }),
+    addPreference(preference) {
+      if (!conn.isOpen()) return Promise.reject(new Error('offline'));
+      const reqId = `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+      return new Promise((resolve, reject) => {
+        pendingAdds.set(reqId, { resolve, reject, timer: setTimeout(() => settleAdd(reqId, { error: 'timed out' }), SAVE_TIMEOUT_MS) });
+        if (!conn.send({ t: 'addPreference', reqId, preference })) settleAdd(reqId, { error: 'offline' });
+      });
+    },
     handoff(h) {
       if (!synced || !conn.isOpen()) return Promise.reject(new Error('offline'));
       // Strokes not sent yet go first; the socket keeps the order, so the agent reads them.
@@ -258,6 +290,7 @@ export function startLive(api: ExcalidrawImperativeAPI, wsUrls: string[], ev: Li
       throttle.cancel();
       settleSave({ error: 'viewer closed' });
       failHandoffs('viewer closed');
+      failAdds('viewer closed');
       stopped = true;
       offChange();
       document.removeEventListener('visibilitychange', onVisibility);

@@ -1,7 +1,8 @@
 import { Excalidraw, Footer, MainMenu, WelcomeScreen, useDevice } from '@excalidraw/excalidraw';
 import type { ExcalidrawImperativeAPI, UIOptions } from '@excalidraw/excalidraw/types';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ThemeChoice } from '../../src/shared/protocol';
+import { drawDefaults } from '../../src/shared/preferences';
+import type { BoardPreference, ThemeChoice } from '../../src/shared/protocol';
 import { readConfig, storage, type ThemePreference } from './config';
 import type { LinkStatus } from './connection';
 import { createFollower } from './follow';
@@ -15,6 +16,18 @@ import { StatusPill } from './StatusPill';
 const FOLLOW_KEY = 'whiteboard-mcp:follow';
 const SAVE_SHORTCUT = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘S' : 'Ctrl+S';
 const SAVED_TOAST_MS = 4000;
+const FONT_IDS: Record<string, number> = { hand: 5, normal: 6, code: 8 };
+
+/**
+ * What the human's own drawing tools start with: the board's active drawing preferences, else Excalidraw's
+ * defaults. Shape label alignment has no tool default in Excalidraw; it applies to the agent's drawing.
+ */
+function toolDefaults(prefs: BoardPreference[]) {
+  const d = drawDefaults(prefs);
+  const font = typeof d.fontFamily === 'number' ? d.fontFamily : FONT_IDS[String(d.fontFamily)];
+  return { currentItemFontFamily: font ?? 5, currentItemRoughness: d.roughness ?? 1, currentItemTextAlign: d.textAlign ?? 'left' };
+}
+
 const isSaveKey = (e: KeyboardEvent) => (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's';
 const isThemeKey = (e: KeyboardEvent) => e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyD';
 const UI_OPTIONS: Partial<UIOptions> = {
@@ -46,6 +59,8 @@ export function App() {
   const [viewers, setViewers] = useState(0);
   const [follow, setFollow] = useState(() => storage.get(FOLLOW_KEY) !== '0');
   const [title, setTitle] = useState('');
+  const [preferences, setPreferences] = useState<BoardPreference[]>([]);
+  const appliedTools = useRef('');
   const [saving, setSaving] = useState(false);
   const closeSave = useCallback(() => setSaving(false), []);
   const live = useRef<Live | null>(null);
@@ -68,6 +83,16 @@ export function App() {
       agentDrew: follower.push,
       title: (t) => setTitle(t === config.canvasId ? '' : t),
       prefs: (p) => setThemeChoice(p.theme),
+      preferences: (list) => {
+        setPreferences(list);
+        // Only when they change, so a tool the human picked by hand isn't reset on every update.
+        const tools = toolDefaults(list);
+        const key = JSON.stringify(tools);
+        if (key !== appliedTools.current) {
+          appliedTools.current = key;
+          api.updateScene({ appState: tools as never });
+        }
+      },
       dark: () => themeRef.current === 'dark',
       fellBack: () => void leaveDeadProxy(config.directPage),
     });
@@ -136,6 +161,14 @@ export function App() {
       follow={follow}
       onToggleFollow={toggleFollow}
       onNote={(text) => live.current?.sendNote(text) ?? false}
+      preferences={preferences}
+      onSetPreference={(id, active) => {
+        if (!live.current?.setPreference(id, active)) return false;
+        // Flip it now; the daemon's update follows and confirms it.
+        setPreferences((list) => list.map((p) => (p.id !== id ? p : active === null ? (({ override: _o, ...rest }) => ({ ...rest, active: p.everywhere }))(p) : { ...p, active, override: active })));
+        return true;
+      }}
+      onAddPreference={(p) => live.current?.addPreference(p) ?? Promise.reject(new Error('offline'))}
     />
   ) : (
     <div className="xl-pill xl-pill--error" role="status">
