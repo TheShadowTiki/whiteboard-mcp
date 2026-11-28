@@ -192,6 +192,7 @@ const FIELD_SCHEMA: Record<keyof ElementSpec, Omit<Schema, 'description'>> = {
   fontSize: { type: 'number' },
   fontFamily: { type: 'string' },
   textAlign: { type: 'string' },
+  verticalAlign: { type: 'string' },
   rounded: { type: 'boolean' },
   startArrowhead: { type: 'string' },
   endArrowhead: { type: 'string' },

@@ -24,6 +24,8 @@ export interface ElementSpec {
   fontSize?: number;
   fontFamily?: 'hand' | 'normal' | 'code' | number;
   textAlign?: 'left' | 'center' | 'right';
+  /** Shape labels only: top or middle (default middle). */
+  verticalAlign?: 'top' | 'middle';
   rounded?: boolean;
   startArrowhead?: string;
   endArrowhead?: string;
@@ -33,9 +35,13 @@ export interface ElementSpec {
   link?: string;
 }
 
+/** Drawing defaults for new elements (the board's mechanical preferences); a spec's own values win. */
+export type DrawDefaults = Partial<Pick<ElementSpec, 'fontFamily' | 'roughness' | 'textAlign' | 'verticalAlign'>>;
+
 export interface BuildOptions {
   now?: number;
   random?: () => number;
+  defaults?: DrawDefaults;
 }
 
 export interface BuildResult {
@@ -123,7 +129,7 @@ export const ELEMENT_SPEC_FIELDS: Record<keyof ElementSpec, string> = {
   y: 'Top edge in canvas px.',
   width: 'Width in px. Shapes auto-size to their label when omitted.',
   height: 'Height in px.',
-  label: 'Text centered inside a shape, on an arrow, or a frame name. "" removes it.',
+  label: 'Text inside a shape (centred unless textAlign/verticalAlign), on an arrow, or a frame name. "" removes it.',
   text: 'Content of a text element (use \\n for new lines).',
   from: 'Arrow/line start: id of the element to connect from (edge point computed automatically).',
   to: 'Arrow/line end: id of the element to connect to.',
@@ -137,7 +143,8 @@ export const ELEMENT_SPEC_FIELDS: Record<keyof ElementSpec, string> = {
   opacity: '0-100 (default 100).',
   fontSize: 'Font size in px (default 20, arrow labels 16).',
   fontFamily: 'hand (default) | normal | code.',
-  textAlign: 'left | center | right (text elements).',
+  textAlign: 'left | center | right (text, shape labels).',
+  verticalAlign: 'top | middle (shape labels).',
   rounded: 'Rounded corners (default true for rectangles, diamonds, arrows, lines).',
   startArrowhead: 'arrow | bar | dot | circle | circle_outline | triangle | triangle_outline | diamond | diamond_outline | crowfoot_one | crowfoot_many | crowfoot_one_or_many | none (default none).',
   endArrowhead: 'Same values as startArrowhead (default arrow for arrows, none for lines).',
@@ -155,6 +162,9 @@ const ARROWHEADS = new Set(['arrow', 'bar', 'dot', 'circle', 'circle_outline', '
 const FILL_STYLES = new Set(['solid', 'hachure', 'cross-hatch', 'zigzag']);
 const STROKE_STYLES = new Set(['solid', 'dashed', 'dotted']);
 const TEXT_ALIGNS = new Set(['left', 'center', 'right']);
+const VERTICAL_ALIGNS = new Set(['top', 'middle']);
+/** Excalidraw's BOUND_TEXT_PADDING: space between a shape's edge and its label. */
+const LABEL_PADDING = 5;
 const FONTS: Record<string, number> = { hand: 5, normal: 6, code: 8 };
 /** FONT_METADATA[family].metrics.lineHeight in Excalidraw 0.18. */
 const LINE_HEIGHTS: Record<number, number> = { 1: 1.25, 2: 1.15, 3: 1.2, 5: 1.25, 6: 1.35, 7: 1.15, 8: 1.25, 9: 1.15 };
@@ -249,10 +259,12 @@ class Session {
   private readonly autoFrames: { id: string; x?: number; y?: number }[] = [];
   private readonly now: number;
   private readonly rand: () => number;
+  readonly defaults: DrawDefaults;
 
   constructor(scene: ExElement[], opts: BuildOptions) {
     this.now = opts.now ?? Date.now();
     this.rand = opts.random ?? Math.random;
+    this.defaults = opts.defaults ?? {};
     for (const el of scene as Elem[]) {
       this.orig.set(el.id, el);
       this.work.set(el.id, el);
@@ -448,7 +460,7 @@ class Session {
     if (s) g[0] = edgePoint(s, n > 1 ? (g[1] as Point) : e ? center(e) : (g[n] as Point), sGap);
     if (e) g[n] = edgePoint(e, n > 1 ? (g[n - 1] as Point) : s ? center(s) : (g[0] as Point), eGap);
     this.setPoints(el, g);
-    this.centerLabel(el.id);
+    this.placeLabel(el.id);
   }
 
   route(id: string): void {
@@ -456,13 +468,31 @@ class Session {
     this.placeEnds(a, globalPoints(a), this.target(a.startBinding), this.target(a.endBinding), a.startBinding?.gap ?? GAP, a.endBinding?.gap ?? GAP);
   }
 
-  centerLabel(containerId: string): void {
+  /** Puts the label where Excalidraw would: by its alignment inside a shape, centred on an arrow. */
+  placeLabel(containerId: string): void {
     const c = this.live(containerId);
     const label = this.live(c?.boundElements?.find((b) => b.type === 'text')?.id);
     if (!c || !label) return;
-    const [cx, cy] = isLinear(c) ? midpoint(c) : center(c);
-    const x = cx - label.width / 2;
-    const y = cy - label.height / 2;
+    let x: number;
+    let y: number;
+    if (isLinear(c)) {
+      const [cx, cy] = midpoint(c);
+      [x, y] = [cx - label.width / 2, cy - label.height / 2];
+    } else {
+      // Excalidraw's getContainerCoords: the padding, plus the inset of an ellipse's or diamond's inner box.
+      let ox = LABEL_PADDING;
+      let oy = LABEL_PADDING;
+      if (c.type === 'ellipse') {
+        ox += (c.width / 2) * (1 - Math.SQRT1_2);
+        oy += (c.height / 2) * (1 - Math.SQRT1_2);
+      } else if (c.type === 'diamond') {
+        ox += c.width / 4;
+        oy += c.height / 4;
+      }
+      const [cx, cy] = center(c);
+      x = label.textAlign === 'left' ? c.x + ox : label.textAlign === 'right' ? c.x + c.width - ox - label.width : cx - label.width / 2;
+      y = label.verticalAlign === 'top' ? c.y + oy : cy - label.height / 2;
+    }
     if (label.x !== x || label.y !== y) Object.assign(this.edit(label.id), { x, y });
   }
 
@@ -478,8 +508,12 @@ class Session {
     const content = text ?? old?.originalText ?? old?.text;
     if (content === undefined) return;
     const fontSize = this.num(spec.fontSize, 'fontSize', c.id, true) ?? old?.fontSize ?? (c.type === 'arrow' ? 16 : 20);
-    const fontFamily = this.font(spec, c.id) ?? old?.fontFamily ?? 5;
-    const props = textProps(content, fontSize, fontFamily, 'center', 'middle', c.id);
+    const fontFamily = this.font(spec, c.id) ?? old?.fontFamily ?? this.font(this.defaults, c.id) ?? 5;
+    // Arrow labels sit centred on the arrow; shape labels follow their alignment.
+    const linear = isLinear(c);
+    const align = linear ? 'center' : (this.oneOf(spec.textAlign, TEXT_ALIGNS, 'textAlign', c.id) ?? old?.textAlign ?? this.defaults.textAlign ?? 'center');
+    const valign = linear ? 'middle' : (this.oneOf(spec.verticalAlign, VERTICAL_ALIGNS, 'verticalAlign', c.id) ?? old?.verticalAlign ?? this.defaults.verticalAlign ?? 'middle');
+    const props = textProps(content, fontSize, fontFamily, align, valign, c.id);
     if (old) {
       Object.assign(this.edit(old.id), props, spec.strokeColor === undefined ? {} : { strokeColor: c.strokeColor });
     } else {
@@ -488,7 +522,7 @@ class Session {
       this.put(this.base(id, 'text', { ...props, strokeColor: c.strokeColor, groupIds: [...(c.groupIds ?? [])], frameId: c.frameId ?? null }));
       this.addBound(c.id, { id, type: 'text' });
     }
-    this.centerLabel(c.id);
+    this.placeLabel(c.id);
   }
 
   setFrame(el: Elem, frame: string | undefined): void {
@@ -498,7 +532,10 @@ class Session {
     this.framed.push(el.id);
   }
 
-  create(spec: ElementSpec, id: string, type: ShapeType): boolean {
+  create(given: ElementSpec, id: string, type: ShapeType): boolean {
+    // The board's drawing defaults fill what the spec leaves out; existing elements are never restyled.
+    const spec: ElementSpec = { ...this.defaults };
+    for (const [k, v] of Object.entries(given)) if (v !== undefined) (spec as Record<string, unknown>)[k] = v;
     const style = this.style(spec, id);
     const sx = this.num(spec.x, 'x', id);
     const sy = this.num(spec.y, 'y', id);
@@ -604,7 +641,7 @@ class Session {
     this.setFrame(el, spec.frame);
     const oldLabel = this.live(el.boundElements?.find((b) => b.type === 'text')?.id);
     if (oldLabel && Array.isArray(spec.groupIds)) this.edit(oldLabel.id).groupIds = [...(el.groupIds ?? [])];
-    const labelStyle = fontSize !== undefined || fontFamily !== undefined || spec.strokeColor !== undefined;
+    const labelStyle = fontSize !== undefined || fontFamily !== undefined || spec.strokeColor !== undefined || spec.textAlign !== undefined || spec.verticalAlign !== undefined;
 
     if (el.type === 'text') {
       const align = this.oneOf(spec.textAlign, TEXT_ALIGNS, 'textAlign', id);
@@ -615,7 +652,7 @@ class Session {
       }
       if (x !== undefined) el.x = x;
       if (y !== undefined) el.y = y;
-      if (el.containerId) this.centerLabel(el.containerId);
+      if (el.containerId) this.placeLabel(el.containerId);
     } else if (isLinear(el) || el.type === 'freedraw') {
       const pts = this.points(spec.points, id);
       const ox = x ?? el.x;
@@ -667,7 +704,7 @@ class Session {
       } else if (spec.label) {
         this.warn(`${id}: ${el.type} cannot carry a label; ignored`);
       }
-      this.centerLabel(id);
+      this.placeLabel(id);
     }
     if ([el.x, el.y, el.width, el.height].join() !== before) this.moved.add(id);
     return true;
