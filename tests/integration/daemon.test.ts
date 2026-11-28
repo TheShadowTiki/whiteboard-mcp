@@ -1154,7 +1154,7 @@ describe('board preferences', () => {
     expect((await v.take('preferences')).preferences[0]).toMatchObject({ active: false, override: false });
 
     v.send({ t: 'addPreference', reqId: 'a1', preference: { setting: 'textAlign', value: 'left', everywhere: false } });
-    expect(await v.take('preferenceAdded')).toMatchObject({ reqId: 'a1', ok: true, preference: { id: 'left-aligned-text-and-shape-labels', everywhere: false } });
+    expect(await v.take('preferenceAdded')).toMatchObject({ reqId: 'a1', ok: true, preference: { id: 'left-aligned-text-and-shape', everywhere: false } });
     expect((await v.take('preferences')).preferences[1]).toMatchObject({ active: true, override: true });
 
     v.send({ t: 'addPreference', reqId: 'a2', preference: { setting: 'corners', value: 'square' } });

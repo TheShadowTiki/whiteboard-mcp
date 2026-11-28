@@ -8,6 +8,8 @@ import type { BoardPreference, NewPreference, Preference, PreferenceKind, Prefer
 export const MAX_PREFERENCES = 100;
 export const MAX_PREFERENCE_TEXT = 500;
 const MAX_ID = 48;
+/** Generated ids stop at about this length. */
+const ID_LENGTH = 32;
 
 /** The drawing settings a preference can fix, their values, and how each reads. */
 export const PREFERENCE_SETTINGS: Record<PreferenceSetting, { values: readonly string[]; describe(value: string): string }> = {
@@ -48,14 +50,19 @@ export function parseNewPreference(input: unknown): Required<Pick<NewPreference,
 
 /** A readable id from the text, unique among `taken`. */
 export function preferenceId(text: string, taken: ReadonlySet<string>): string {
-  const base =
-    text
-      .toLowerCase()
-      .normalize('NFKD')
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, MAX_ID - 4)
-      .replace(/-+$/, '') || 'pref';
+  const slug = text
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  // Short enough to type in canvas_preferences set, cut at a word boundary.
+  let base = slug;
+  if (base.length > ID_LENGTH) {
+    const cut = base.slice(0, ID_LENGTH);
+    const dash = cut.lastIndexOf('-');
+    base = dash >= ID_LENGTH / 2 ? cut.slice(0, dash) : cut;
+  }
+  base ||= 'pref';
   let id = base;
   for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
   return id;

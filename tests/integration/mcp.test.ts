@@ -919,7 +919,7 @@ describe('board preferences for the agent', () => {
     const removed = (await call(client, 'canvas_preferences', { action: 'remove', id: 'number-every-step' })).text;
     expect(removed).toContain('Removed [number-every-step] from every board.');
     expect(removed).not.toContain('- [number-every-step]');
-    for (const id of ['normal-font', 'left-aligned-text-and-shape-labels', 'shape-labels-at-the-top']) await call(client, 'canvas_preferences', { action: 'remove', id });
+    for (const id of ['normal-font', 'left-aligned-text-and-shape', 'shape-labels-at-the-top']) await call(client, 'canvas_preferences', { action: 'remove', id });
   });
 
   it('tells a chat once when the human changes the preferences from the board', async () => {

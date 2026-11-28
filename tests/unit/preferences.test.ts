@@ -33,6 +33,8 @@ describe('preferenceId', () => {
     expect(preferenceId('Answer questions in chat!', new Set())).toBe('answer-questions-in-chat');
     expect(preferenceId('normal font', new Set(['normal-font', 'normal-font-2']))).toBe('normal-font-3');
     expect(preferenceId('???', new Set())).toBe('pref');
+    expect(preferenceId('Indent multi-line and bulleted text with leading spaces', new Set())).toBe('indent-multi-line-and-bulleted');
+    expect(preferenceId('Supercalifragilisticexpialidociousandmore words', new Set())).toBe('supercalifragilisticexpialidocio');
   });
 });
 
