@@ -223,6 +223,33 @@ export interface BoardPreference extends Preference {
 /** `agent`: an agent session got it; `note`: no session could take it, so it was kept as a note on the board. */
 export type HandoffResult = 'agent' | 'note';
 
+/** An agent session the human can send to, as the viewer's session picker shows it. */
+export interface AgentSession {
+  /** The daemon's key for it, stable while its MCP server runs (reconnects keep it). */
+  key: string;
+  /** The Claude Code session's name (its /rename title, else its generated title), when known. */
+  name?: string;
+  /** Its working folder. */
+  folder?: string;
+  sessionId?: string;
+  pid?: number;
+  /** When its MCP server started, ms since the epoch. */
+  startedAt?: number;
+  /** Its last tool call on any board, ms since the epoch. */
+  usedAt?: number;
+  /** Whether it has used this board; a handoff can still go to one that hasn't. */
+  onBoard: boolean;
+}
+
+/** Where this viewer's handoffs go: the pinned session, else `auto` (the board's most recent), else none. */
+export interface AgentTargets {
+  sessions: AgentSession[];
+  /** The session auto would pick now. */
+  auto?: string;
+  /** This viewer's pinned session. */
+  pinned?: string;
+}
+
 /** Messages sent by the daemon to a browser viewer over WebSocket. */
 export type ServerMessage =
   | { t: 'snapshot'; canvas: CanvasSnapshot }
@@ -241,8 +268,13 @@ export type ServerMessage =
   | { t: 'preferenceAdded'; reqId: string; ok: true; preference: Preference }
   | { t: 'preferenceAdded'; reqId: string; ok: false; error: string }
   /** Answers this viewer's own `handoff`. */
-  | { t: 'handoff'; reqId: string; ok: true; result: HandoffResult }
+  | { t: 'handoff'; reqId: string; ok: true; result: HandoffResult; agent?: AgentSession }
   | { t: 'handoff'; reqId: string; ok: false; error: string }
+  /**
+   * The sessions this viewer can send to, on connect and whenever they change. `lost`: the pinned session
+   * went away, so this viewer is back on auto.
+   */
+  | ({ t: 'agents'; lost?: AgentSession } & AgentTargets)
   | { t: 'error'; message: string };
 
 /** Messages sent by a browser viewer to the daemon over WebSocket. */
@@ -259,17 +291,30 @@ export type ClientMessage =
   | { t: 'preference'; id: string; active: boolean | null }
   /** Adds a preference, for every board or only this one. Answered with `preferenceAdded`. */
   | { t: 'addPreference'; reqId: string; preference: NewPreference }
+  /** Pins this viewer's handoffs to one session (a key from `agents`), or back to auto with null. */
+  | { t: 'target'; key: string | null }
   /** "Send to agent": goes to the agent session on this board, else becomes a note. Answered with `handoff`. */
   | ({ t: 'handoff'; reqId: string } & Handoff);
 
+/** What an agent session says about itself, so the human can tell sessions apart in the picker. */
+export interface AgentIdentity {
+  name?: string;
+  folder?: string;
+  sessionId?: string;
+  startedAt?: number;
+}
+
 /**
  * Agent sessions that can be woken (an MCP server whose agent app gives it a way to start a turn) connect
- * to `API.agentWs`. A viewer's handoff goes to the most recently active session on that board.
+ * to `API.agentWs`. A viewer's handoff goes to the session that viewer pinned, else to the most recently
+ * active session on that board.
  */
 export type AgentMessage =
   /** `boards`: the boards this session's chats are on. */
-  | { t: 'hello'; boards: string[]; pid?: number }
+  | ({ t: 'hello'; boards: string[]; pid?: number } & AgentIdentity)
   | { t: 'boards'; boards: string[] }
+  /** Its name changed (renamed, or Claude Code generated a title). */
+  | { t: 'name'; name: string }
   /** The session just used this board (a tool call). */
   | { t: 'active'; board: string }
   | { t: 'delivered'; reqId: string; ok: boolean; error?: string };

@@ -966,7 +966,8 @@ describe('panel hosts', () => {
 describe('handoff (Send to agent)', () => {
   type AgentMsg = { t: string; reqId: string; canvasId: string; title: string; ids: string[]; point?: unknown; region?: unknown; text?: string; at: number };
 
-  async function agent(d: Daemon, boards: string[], token = d.token) {
+  let nextPid = 1;
+  async function agent(d: Daemon, boards: string[], token = d.token, hello: Record<string, unknown> = {}) {
     const ws = new WebSocket(`ws://127.0.0.1:${d.port}/ws/agent?token=${token}`);
     sockets.push(ws);
     await new Promise((resolve, reject) => {
@@ -976,12 +977,13 @@ describe('handoff (Send to agent)', () => {
     const got: AgentMsg[] = [];
     ws.on('message', (m) => got.push(JSON.parse(String(m))));
     const before = d.stats().agents;
-    ws.send(JSON.stringify({ t: 'hello', boards, pid: 1 }));
+    ws.send(JSON.stringify({ t: 'hello', boards, pid: nextPid++, ...hello }));
     await until(() => d.stats().agents > before || d.stats().agents > 0);
     await sleep(30);
     return {
       ws,
       got,
+      key: `p${nextPid - 1}`,
       send: (msg: unknown) => ws.send(JSON.stringify(msg)),
       deliver: (reqId: string, ok = true, error?: string) => ws.send(JSON.stringify({ t: 'delivered', reqId, ok, error })),
     };
@@ -995,7 +997,7 @@ describe('handoff (Send to agent)', () => {
     await until(() => a.got.length === 1);
     expect(a.got[0]).toMatchObject({ t: 'handoff', canvasId: 'h1', ids: ['x'], region: { x: 0, y: 0, width: 50, height: 40 }, text: 'tidy this' });
     a.deliver(a.got[0]!.reqId);
-    expect(await v.take('handoff')).toEqual({ t: 'handoff', reqId: 'r1', ok: true, result: 'agent' });
+    expect(await v.take('handoff')).toMatchObject({ t: 'handoff', reqId: 'r1', ok: true, result: 'agent', agent: { key: 'p1', onBoard: true } });
     expect(d.stats().pending).toBe(0);
   });
 
@@ -1027,6 +1029,64 @@ describe('handoff (Send to agent)', () => {
     a.ws.terminate();
     expect(await v.take('handoff', (m) => m.reqId === 'gone')).toMatchObject({ ok: true, result: 'note' });
     await until(() => d.stats().agents === 0 && d.stats().pending === 0);
+  });
+
+  it('tells viewers which sessions they can send to, with their names, board first', async () => {
+    const d = await start();
+    const v = await viewer(d, 's1');
+    expect(await v.take('agents')).toEqual({ t: 'agents', sessions: [] });
+    const other = await agent(d, ['elsewhere'], d.token, { name: 'Other work', folder: '/repo', sessionId: 'sid-2', startedAt: 1000 });
+    const mine = await agent(d, ['s1'], d.token, { name: 'Board\nwork', sessionId: 'sid-1' });
+    const list = await v.take('agents', (m) => m.sessions.length === 2);
+    expect(list.auto).toBe(mine.key);
+    expect(list.sessions.map((s) => [s.name, s.onBoard])).toEqual([['Board work', true], ['Other work', false]]);
+    expect(list.sessions[1]).toMatchObject({ folder: '/repo', sessionId: 'sid-2', startedAt: 1000 });
+
+    other.send({ t: 'name', name: 'Renamed' });
+    expect((await v.take('agents', (m) => m.sessions.some((s) => s.name === 'Renamed'))).sessions).toHaveLength(2);
+    other.send({ t: 'active', board: 's1' });
+    const after = await v.take('agents', (m) => m.auto === other.key);
+    expect(after.sessions[0]).toMatchObject({ key: other.key, onBoard: true });
+    expect(after.sessions[0]!.usedAt).toBeGreaterThan(0);
+  });
+
+  it('sends to the session this viewer pinned, even one not on the board, and back to auto with null', async () => {
+    const d = await start();
+    const onBoard = await agent(d, ['s2']);
+    const elsewhere = await agent(d, ['other']);
+    const v = await viewer(d, 's2');
+    const v2 = await viewer(d, 's2');
+    v.send({ t: 'target', key: elsewhere.key });
+    expect(await v.take('agents', (m) => m.pinned === elsewhere.key)).toMatchObject({ auto: onBoard.key });
+
+    v.send({ t: 'handoff', reqId: 'pinned', ids: [] });
+    await until(() => elsewhere.got.length === 1);
+    expect(elsewhere.got[0]).toMatchObject({ canvasId: 's2' });
+    elsewhere.deliver(elsewhere.got[0]!.reqId);
+    expect(await v.take('handoff')).toMatchObject({ result: 'agent', agent: { key: elsewhere.key, onBoard: false } });
+
+    // Another tab on the same board keeps auto.
+    v2.send({ t: 'handoff', reqId: 'auto', ids: [] });
+    await until(() => onBoard.got.length === 1);
+
+    v.send({ t: 'target', key: null });
+    expect((await v.take('agents', (m) => !m.pinned && m.auto === onBoard.key)).pinned).toBeUndefined();
+    v.send({ t: 'target', key: 'p999' });
+    expect((await v.take('agents', (m) => !m.pinned)).pinned).toBeUndefined();
+  });
+
+  it('puts a viewer back on auto, and says so, when its pinned session leaves', async () => {
+    const d = await start();
+    const pinned = await agent(d, ['s3'], d.token, { name: 'Leaving' });
+    const stays = await agent(d, ['s3']);
+    const v = await viewer(d, 's3');
+    v.send({ t: 'target', key: pinned.key });
+    await v.take('agents', (m) => m.pinned === pinned.key);
+    pinned.ws.close();
+    const msg = await v.take('agents', (m) => !!m.lost);
+    expect(msg).toMatchObject({ lost: { key: pinned.key, name: 'Leaving' }, auto: stays.key });
+    expect(msg.pinned).toBeUndefined();
+    expect(msg.sessions.map((s) => s.key)).toEqual([stays.key]);
   });
 
   it('picks the agent that used the board most recently', async () => {

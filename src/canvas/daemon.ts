@@ -14,6 +14,8 @@ import {
   VIEWER_META,
   parseViewerPath,
   type Actor,
+  type AgentSession,
+  type AgentTargets,
   type ApplyResponse,
   type BinaryFile,
   type CanvasMeta,
@@ -72,6 +74,8 @@ interface Viewer {
   ws: WebSocket;
   canvasId: string;
   visible: boolean;
+  /** The agent session (its key) this viewer's handoffs go to; auto when unset. */
+  pinned?: string;
   /** Activity sequence number; higher means more recently active. */
   lastActive: number;
   alive: boolean;
@@ -101,6 +105,17 @@ interface PendingShow {
 /** An agent session that can be woken with a handoff (its MCP server connects to `API.agentWs`). */
 interface Agent {
   ws: WebSocket;
+  /** Stable while its MCP server runs (from its pid), so a reconnect keeps a viewer's pin. */
+  key: string;
+  /** Said hello: only then is it offered to viewers. */
+  greeted: boolean;
+  pid?: number;
+  name?: string;
+  folder?: string;
+  sessionId?: string;
+  startedAt?: number;
+  /** Its last tool call on any board, ms since the epoch. */
+  usedAt?: number;
   /** The boards its chats are on. */
   boards: Set<string>;
   /** Activity sequence number of its last tool call per board. */
@@ -127,6 +142,16 @@ const MAX_REQ_ID = 64;
 const DEFAULT_HOST_GRACE_MS = 5_000;
 const MAX_HOST_FOLDERS = 64;
 const MAX_HOST_ID = 256;
+const MAX_AGENT_NAME = 120;
+const MAX_AGENT_FOLDER = 4096;
+const MAX_SESSION_ID = 100;
+
+const boundedString = (v: unknown, max: number): string | undefined => {
+  if (typeof v !== 'string') return undefined;
+  const s = v.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  return s ? s.slice(0, max) : undefined;
+};
+const epochMs = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : undefined);
 
 function contains(folder: string, target: string): boolean {
   const rel = relative(folder, target);
@@ -305,6 +330,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const pendingShows = new Map<string, PendingShow>();
   const hostWaits = new Set<HostWait>();
   const agents = new Set<Agent>();
+  let agentSeq = 0;
   const pendingHandoffs = new Map<string, PendingHandoff>();
   const handoffTimeoutMs = opts.handoffTimeoutMs ?? DEFAULT_HANDOFF_TIMEOUT_MS;
   const startedAt = Date.now();
@@ -481,6 +507,56 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     return best;
   }
 
+  const offered = (a: Agent) => a.greeted && a.ws.readyState === WebSocket.OPEN;
+
+  /** The open agent with this key (the newest, if a reconnect overlaps its old socket). */
+  function agentByKey(key: string): Agent | undefined {
+    let found: Agent | undefined;
+    for (const a of agents) if (a.key === key && offered(a)) found = a;
+    return found;
+  }
+
+  function agentInfo(a: Agent, canvasId: string): AgentSession {
+    return {
+      key: a.key,
+      onBoard: a.boards.has(canvasId),
+      ...(a.name ? { name: a.name } : {}),
+      ...(a.folder ? { folder: a.folder } : {}),
+      ...(a.sessionId ? { sessionId: a.sessionId } : {}),
+      ...(a.pid !== undefined ? { pid: a.pid } : {}),
+      ...(a.startedAt ? { startedAt: a.startedAt } : {}),
+      ...(a.usedAt ? { usedAt: a.usedAt } : {}),
+    };
+  }
+
+  /** The sessions a viewer can pick from: those on its board first (most recent first), then the rest. */
+  function targetsFor(viewer: Viewer): AgentTargets {
+    const board = viewer.canvasId;
+    const list = [...agents].filter(offered);
+    const rank = (a: Agent) => (a.boards.has(board) ? 1 : 0);
+    list.sort((a, b) => rank(b) - rank(a) || (b.activeOn.get(board) ?? 0) - (a.activeOn.get(board) ?? 0) || (b.usedAt ?? 0) - (a.usedAt ?? 0) || b.lastActive - a.lastActive);
+    const auto = pickAgent(board);
+    const pinned = viewer.pinned && agentByKey(viewer.pinned) ? viewer.pinned : undefined;
+    return { sessions: list.map((a) => agentInfo(a, board)), ...(auto ? { auto: auto.key } : {}), ...(pinned ? { pinned } : {}) };
+  }
+
+  /** Tells every viewer who it can send to now. */
+  function pushAgents(): void {
+    for (const set of viewersByCanvas.values()) for (const v of set) send(v, { t: 'agents', ...targetsFor(v) });
+  }
+
+  /** An agent left: viewers pinned to it go back to auto, and are told so. */
+  function agentLeft(agent: Agent): void {
+    const lost = agentByKey(agent.key) ? undefined : agent;
+    for (const set of viewersByCanvas.values()) {
+      for (const v of set) {
+        const wasPinned = lost && v.pinned === lost.key;
+        if (wasPinned) v.pinned = undefined;
+        send(v, { t: 'agents', ...targetsFor(v), ...(wasPinned ? { lost: agentInfo(lost, v.canvasId) } : {}) });
+      }
+    }
+  }
+
   function sendAgent(agent: Agent, msg: ServerAgentMessage): void {
     if (agent.ws.readyState !== WebSocket.OPEN) return;
     if (agent.ws.bufferedAmount > MAX_SOCKET_BUFFER) return void agent.ws.terminate();
@@ -513,13 +589,14 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         send(viewer, { t: 'handoff', reqId, ok: false, error: 'internal_error' });
       }
     };
-    const agent = pickAgent(canvasId);
+    // The session this viewer pinned, even one that hasn't used the board yet; else the board's most recent.
+    const agent = (viewer.pinned ? agentByKey(viewer.pinned) : undefined) ?? pickAgent(canvasId);
     if (!agent) return asNote();
     const id = randomUUID();
     const finish = (ok: boolean, error?: string) => {
       if (!pendingHandoffs.delete(id)) return;
       clearTimeout(timer);
-      if (ok) return send(viewer, { t: 'handoff', reqId, ok: true, result: 'agent' });
+      if (ok) return send(viewer, { t: 'handoff', reqId, ok: true, result: 'agent', agent: agentInfo(agent, canvasId) });
       log(`handoff not delivered: ${error ?? 'unknown'}`);
       asNote();
     };
@@ -866,6 +943,12 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
           }
           return handoff(viewer, reqId, h);
         }
+        case 'target': {
+          if (msg.key !== null && (typeof msg.key !== 'string' || !msg.key || msg.key.length > MAX_REQ_ID)) throw new ValidationError('key must be a session key or null');
+          // A session that left meanwhile can't be pinned; the answer shows the viewer what it is on instead.
+          viewer.pinned = msg.key !== null && agentByKey(msg.key) ? msg.key : undefined;
+          return send(viewer, { t: 'agents', ...targetsFor(viewer) });
+        }
         default:
           throw new ValidationError(`unknown message type ${JSON.stringify(msg.t)}`);
       }
@@ -927,14 +1010,32 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       case 'boards': {
         agent.boards = new Set(parseBoards(msg.boards));
         for (const id of [...agent.activeOn.keys()]) if (!agent.boards.has(id)) agent.activeOn.delete(id);
-        return;
+        if (msg.t === 'hello') {
+          agent.greeted = true;
+          if (typeof msg.pid === 'number' && Number.isSafeInteger(msg.pid) && msg.pid > 0) {
+            agent.pid = msg.pid;
+            agent.key = `p${msg.pid}`;
+          }
+          agent.name = boundedString(msg.name, MAX_AGENT_NAME);
+          agent.folder = boundedString(msg.folder, MAX_AGENT_FOLDER);
+          agent.sessionId = boundedString(msg.sessionId, MAX_SESSION_ID);
+          agent.startedAt = epochMs(msg.startedAt);
+        }
+        return pushAgents();
       }
       case 'active': {
         const [board] = parseBoards([msg.board]);
         if (!board) return;
         agent.boards.add(board);
         agent.activeOn.set(board, agent.lastActive);
-        return;
+        agent.usedAt = Date.now();
+        return pushAgents();
+      }
+      case 'name': {
+        const name = boundedString(msg.name, MAX_AGENT_NAME);
+        if (!name || name === agent.name) return;
+        agent.name = name;
+        return pushAgents();
       }
       case 'delivered': {
         const entry = typeof msg.reqId === 'string' ? pendingHandoffs.get(msg.reqId) : undefined;
@@ -946,7 +1047,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   }
 
   function onAgent(ws: WebSocket): void {
-    const agent: Agent = { ws, boards: new Set(), activeOn: new Map(), lastActive: ++activitySeq, alive: true };
+    const agent: Agent = { ws, key: `a${++agentSeq}`, greeted: false, boards: new Set(), activeOn: new Map(), lastActive: ++activitySeq, alive: true };
     agents.add(agent);
     ws.on('pong', () => {
       agent.alive = true;
@@ -956,6 +1057,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     ws.on('close', () => {
       agents.delete(agent);
       for (const entry of [...pendingHandoffs.values()]) if (entry.agent === agent) entry.finish(false, 'agent_disconnected');
+      if (agent.greeted) agentLeft(agent);
     });
   }
 
@@ -982,6 +1084,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       send(viewer, { t: 'snapshot', canvas: store.snapshot(canvasId, viewers.size) });
       send(viewer, { t: 'prefs', prefs });
       send(viewer, { t: 'preferences', preferences: boardPreferences(canvasId) });
+      send(viewer, { t: 'agents', ...targetsFor(viewer) });
     } catch (err) {
       log(`snapshot failed: ${String(err)}`);
       return void ws.close(1011, 'snapshot failed');

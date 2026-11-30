@@ -3,12 +3,14 @@
  * (`API.agentWs`), tells it which boards this session's chats are on, and turns each handoff the daemon
  * forwards into a message in the session's inbox (inbox.ts). Only runs when the agent app offers an inbox.
  */
+import { existsSync } from 'node:fs';
 import WebSocket from 'ws';
 import type { CanvasClient } from '../canvas/client.js';
 import { API, type AgentMessage, type ServerAgentMessage } from '../shared/protocol.js';
 import { parseHandoff } from '../shared/handoff.js';
 import { formatHandoff } from './handoffMessage.js';
 import { deliver as deliverToInbox, type Inbox } from './inbox.js';
+import { sessionFromEnv, SessionNamer, type SessionIdentity } from './sessionName.js';
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const debug = (msg: string): void => {
@@ -19,6 +21,8 @@ const MIN_RETRY_MS = 1000;
 const MAX_RETRY_MS = 30_000;
 const CONNECT_TIMEOUT_MS = 5000;
 const SNAPSHOT_TIMEOUT_MS = 3000;
+/** How often the link re-reads the session's name and checks the session is still there. */
+const TICK_MS = 15_000;
 
 export interface AgentLinkOptions {
   inbox: Inbox;
@@ -27,6 +31,17 @@ export interface AgentLinkOptions {
   /** Replaceable in tests. */
   deliver?: (inbox: Inbox, text: string) => Promise<void>;
   minRetryMs?: number;
+  /** Who this session is, for the board's session picker. Default: from Claude Code's environment. */
+  identity?: SessionIdentity;
+  /** The session's current name. Default: read from its Claude Code transcript. */
+  name?: () => string | undefined;
+  /**
+   * Whether the session can still take a handoff. Default: its inbox socket exists and the agent app that
+   * started this server is still its parent. A server left behind by a closed session (or whose inbox is
+   * gone) then drops off the board's picker instead of swallowing what the human sends.
+   */
+  alive?: () => boolean;
+  tickMs?: number;
 }
 
 export class AgentLink {
@@ -37,19 +52,40 @@ export class AgentLink {
   private retryMs: number;
   private stopped = false;
   private started = false;
+  private readonly identity: SessionIdentity;
+  private readonly readName: () => string | undefined;
+  private readonly alive: () => boolean;
+  private readonly startedAt = Date.now();
+  private name?: string;
+  private tickTimer?: NodeJS.Timeout;
 
   constructor(private readonly opts: AgentLinkOptions) {
     this.retryMs = opts.minRetryMs ?? MIN_RETRY_MS;
+    this.identity = opts.identity ?? sessionFromEnv();
+    if (opts.name) this.readName = opts.name;
+    else {
+      const namer = new SessionNamer(this.identity.sessionId);
+      this.readName = () => namer.name();
+    }
+    if (opts.alive) this.alive = opts.alive;
+    else {
+      const parent = process.ppid;
+      this.alive = () => process.ppid === parent && existsSync(opts.inbox.socket);
+    }
   }
 
   start(): void {
     if (this.started || this.stopped) return;
     this.started = true;
+    this.tickTimer = setInterval(() => this.tick(), this.opts.tickMs ?? TICK_MS);
+    this.tickTimer.unref();
     void this.open();
   }
 
   stop(): void {
     this.stopped = true;
+    clearInterval(this.tickTimer);
+    this.tickTimer = undefined;
     clearTimeout(this.retryTimer);
     this.retryTimer = undefined;
     const ws = this.ws;
@@ -71,6 +107,31 @@ export class AgentLink {
     this.send({ t: 'active', board });
   }
 
+  /** Drops off the board while the session can't take a handoff; reports a new name. */
+  private tick(): void {
+    if (this.stopped) return;
+    if (!this.alive()) {
+      if (this.ws) {
+        debug('agent link: session gone (inbox missing or agent app exited); leaving the board');
+        this.ws.terminate();
+      }
+      return;
+    }
+    const name = this.currentName();
+    if (name && name !== this.name) {
+      this.name = name;
+      this.send({ t: 'name', name });
+    }
+  }
+
+  private currentName(): string | undefined {
+    try {
+      return this.readName();
+    } catch {
+      return undefined;
+    }
+  }
+
   private boardList(): string[] {
     return [...new Set(this.boards.values())];
   }
@@ -81,6 +142,7 @@ export class AgentLink {
 
   private async open(): Promise<void> {
     if (this.stopped) return;
+    if (!this.alive()) return this.retry();
     let client: CanvasClient;
     try {
       client = await this.opts.connect();
@@ -96,7 +158,17 @@ export class AgentLink {
     this.ws = ws;
     ws.on('open', () => {
       this.retryMs = this.opts.minRetryMs ?? MIN_RETRY_MS;
-      this.send({ t: 'hello', boards: this.boardList(), pid: process.pid });
+      this.name = this.currentName();
+      const { sessionId, folder } = this.identity;
+      this.send({
+        t: 'hello',
+        boards: this.boardList(),
+        pid: process.pid,
+        startedAt: this.startedAt,
+        ...(sessionId ? { sessionId } : {}),
+        ...(folder ? { folder } : {}),
+        ...(this.name ? { name: this.name } : {}),
+      });
       debug('agent link: connected');
     });
     ws.on('message', (data) => void this.onMessage(client, data.toString()));
