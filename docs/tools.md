@@ -60,6 +60,17 @@ Strokes you just drew are sent first, so the agent sees them. The message reache
 
 It works with Claude Code, which gives each session an inbox the MCP server can write to (`CLAUDE_CODE_MESSAGING_SOCKET`). The session gets clicks for a board once one of its tool calls has used that board; with several sessions on one board, the most recently active one gets them. When no session can take it (another agent app, no tool call on that board yet, `WHITEBOARD_HANDOFF=off`), what you sent is kept as a note on the board instead, and the toast says so.
 
+### Which session it goes to
+
+The status pill shows the session Send to agent goes to, by its Claude Code name (what `/rename` called it, else the title Claude Code gave it; else its folder). Click it to pick another:
+
+- **Auto** (the default): the session that used this board last.
+- **A session on this board**, or **one that hasn't opened it yet**: it gets the board's id with what you sent.
+
+A pick holds for that browser tab only, and the pill shows a pin while it does. If the picked session closes, the tab goes back to auto and a toast says so. The toast after sending names the session that got it.
+
+A session drops off the list when its inbox is gone or the agent app that started its MCP server has exited, so a server left behind by a closed chat can't take what you send. Names are read from Claude Code's session transcript (`~/.claude/projects/…/<session id>.jsonl`), whose format isn't documented; if it changes, sessions show their folder instead.
+
 Right-clicking does nothing while a drawing tool is active (Excalidraw's own behaviour): press V for the selection tool first.
 
 ## Mermaid
