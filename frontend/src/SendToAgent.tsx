@@ -1,12 +1,15 @@
 import { sceneCoordsToViewportCoords, viewportCoordsToSceneCoords } from '@excalidraw/excalidraw';
 import type { AppState, ExcalidrawImperativeAPI } from '@excalidraw/excalidraw/types';
 import { useEffect, useRef, useState } from 'react';
-import type { Handoff, HandoffResult, Point, Region } from '../../src/shared/protocol';
+import type { Handoff, Point, Region } from '../../src/shared/protocol';
+import type { HandoffOutcome } from './live';
 import { handoffFor, isMarkable, normalizeRect } from './region';
 
 interface Props {
   api: ExcalidrawImperativeAPI;
-  send(h: Handoff): Promise<HandoffResult>;
+  send(h: Handoff): Promise<HandoffOutcome>;
+  /** What the session it went to is called in the picker. */
+  nameOf(key: string): string | undefined;
 }
 
 /** A right-click: where it was (scene and screen) and what was selected then. */
@@ -21,10 +24,7 @@ interface Menu {
 const PANEL_WIDTH = 300;
 const PANEL_GAP = 8;
 const TOAST_MS = 4000;
-const MESSAGES: Record<HandoffResult, string> = {
-  agent: 'Sent to agent',
-  note: 'No agent session is on this board; left it as a note',
-};
+const NOTE_MESSAGE = 'No agent session is on this board; left it as a note';
 
 const selectedIds = (s: AppState) => Object.entries(s.selectedElementIds).filter(([, on]) => on).map(([id]) => id);
 
@@ -33,7 +33,7 @@ const selectedIds = (s: AppState) => Object.entries(s.selectedElementIds).filter
  * items to), and the marked region: Excalidraw forgets a drag box on release, so we keep it and draw it
  * until the next click, Escape, or until it's sent.
  */
-export function SendToAgent({ api, send }: Props) {
+export function SendToAgent({ api, send, nameOf }: Props) {
   const [menu, setMenu] = useState<Menu | null>(null);
   const [writing, setWriting] = useState(false);
   const [text, setText] = useState('');
@@ -117,7 +117,10 @@ export function SendToAgent({ api, send }: Props) {
     // Cleared now, not on the answer: the human may already be marking the next region by then.
     if (sent) setRegion(null);
     send(instruction ? { ...h, text: instruction } : h).then(
-      (result) => api.setToast({ message: MESSAGES[result], duration: TOAST_MS }),
+      ({ result, agent }) => {
+        const to = agent ? (nameOf(agent.key) ?? agent.name) : undefined;
+        api.setToast({ message: result === 'note' ? NOTE_MESSAGE : to ? `Sent to ${to}` : 'Sent to agent', duration: TOAST_MS });
+      },
       (err: unknown) => {
         // Not sent: give the region back, unless a new one was marked meanwhile.
         if (sent) setRegion((current) => current ?? sent);

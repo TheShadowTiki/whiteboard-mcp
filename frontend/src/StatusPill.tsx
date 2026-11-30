@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import type { BoardPreference, NewPreference, Preference } from '../../src/shared/protocol';
+import type { AgentTargets, BoardPreference, NewPreference, Preference } from '../../src/shared/protocol';
+import { AgentPicker } from './AgentPicker';
 import type { LinkStatus } from './connection';
 import { Icon } from './Icon';
 import { PreferencesPanel } from './PreferencesPanel';
+import { currentTarget, sessionNames } from './sessions';
 
 interface Props {
   status: LinkStatus;
@@ -14,6 +16,9 @@ interface Props {
   preferences: BoardPreference[];
   onSetPreference(id: string, active: boolean | null): boolean;
   onAddPreference(preference: NewPreference): Promise<Preference>;
+  targets: AgentTargets;
+  /** A session's key, or null for auto. Returns false when offline. */
+  onPickAgent(key: string | null): boolean;
 }
 
 const LABELS: Record<LinkStatus, string> = {
@@ -34,9 +39,11 @@ const EYE = 'M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12zm10 3a3 3 0 1 0 0-6
 const CROSSHAIR = 'M12 2v4M12 18v4M2 12h4M18 12h4M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z';
 const NOTE = 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z';
 const SLIDERS = 'M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4';
+const SEND = 'M5 12h13M13 6l6 6-6 6';
+const PIN = 'M9 4h6l-1 6 3 3H7l3-3-1-6zM12 13v7';
 
-export function StatusPill({ status, viewers, follow, onToggleFollow, onNote, preferences, onSetPreference, onAddPreference }: Props) {
-  const [panel, setPanel] = useState<'note' | 'prefs' | null>(null);
+export function StatusPill({ status, viewers, follow, onToggleFollow, onNote, preferences, onSetPreference, onAddPreference, targets, onPickAgent }: Props) {
+  const [panel, setPanel] = useState<'note' | 'prefs' | 'agents' | null>(null);
   const open = panel === 'note';
   const setOpen = (next: boolean | ((was: boolean) => boolean)) => setPanel((cur) => ((typeof next === 'function' ? next(cur === 'note') : next) ? 'note' : null));
   const [text, setText] = useState('');
@@ -68,6 +75,11 @@ export function StatusPill({ status, viewers, follow, onToggleFollow, onNote, pr
     };
   }, [panel]);
   const on = preferences.filter((p) => p.active).length;
+  const target = currentTarget(targets);
+  const targetName = target.session ? sessionNames(targets.sessions).get(target.session.key) : undefined;
+  const targetTitle = target.session
+    ? `Send to agent goes to ${targetName}${target.pinned ? ' (picked for this tab)' : ' (auto: the session that used this board last)'}. Click to change.`
+    : 'No agent session on this board: Send to agent leaves a note. Click to pick a session.';
 
   const submit = () => {
     const note = text.trim();
@@ -105,11 +117,24 @@ export function StatusPill({ status, viewers, follow, onToggleFollow, onNote, pr
           <Icon d={SLIDERS} />
           {on > 0 && <span className="xl-btn-count">{on}</span>}
         </button>
+        <button
+          type="button"
+          className={`xl-btn xl-target${target.session ? '' : ' xl-target--none'}`}
+          aria-expanded={panel === 'agents'}
+          aria-pressed={target.pinned}
+          onClick={() => setPanel((p) => (p === 'agents' ? null : 'agents'))}
+          title={targetTitle}
+          data-testid="agent-target"
+        >
+          <Icon d={target.pinned ? PIN : SEND} />
+          <span className="xl-target-name">{targetName ?? 'no session'}</span>
+        </button>
         <button type="button" className="xl-btn" aria-expanded={open} onClick={() => setOpen((o) => !o)} title="Note to agent">
           <Icon d={NOTE} />
           <span className="xl-btn-label">Note</span>
         </button>
       </div>
+      {panel === 'agents' && <AgentPicker targets={targets} onPick={onPickAgent} onClose={() => setPanel(null)} />}
       {panel === 'prefs' && <PreferencesPanel preferences={preferences} onSet={onSetPreference} onAdd={onAddPreference} onClose={() => setPanel(null)} />}
       {open && (
         <form

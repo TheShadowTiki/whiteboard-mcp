@@ -7,7 +7,7 @@ const PORT = 47500;
 type Received = { reqId: string; canvasId: string; ids: string[]; point?: { x: number; y: number }; region?: { x: number; y: number; width: number; height: number }; text?: string };
 
 /** A stand-in agent session on the board: records each handoff and accepts it. */
-async function fakeAgent(board: string) {
+async function fakeAgent(board: string, hello: Record<string, unknown> = {}) {
   const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws/agent?token=${TOKEN}`);
   await new Promise((resolve, reject) => {
     ws.once('open', resolve);
@@ -20,7 +20,7 @@ async function fakeAgent(board: string) {
     got.push(msg);
     ws.send(JSON.stringify({ t: 'delivered', reqId: msg.reqId, ok: true }));
   });
-  ws.send(JSON.stringify({ t: 'hello', boards: [board] }));
+  ws.send(JSON.stringify({ t: 'hello', boards: [board], ...hello }));
   return { got, close: () => ws.close() };
 }
 
@@ -173,4 +173,32 @@ test('strokes drawn just before sending reach the daemon first', async ({ page, 
   const snap = await rest.get(api.canvas(canvasId));
   expect(snap.elements.map((e: { id: string }) => e.id)).toContain(id);
   agent.close();
+});
+
+test('the status pill shows which session Send to agent goes to, and picks another one', async ({ page, rest, canvasId }) => {
+  const onBoard = await fakeAgent(canvasId, { pid: 910001, name: 'Board session' });
+  const other = await fakeAgent(`${canvasId}-elsewhere`, { pid: 910002, name: 'Other session', folder: '/work/repo' });
+  await ready(page, rest, canvasId);
+  const target = page.getByTestId('agent-target');
+  await expect(target).toHaveText('Board session');
+  await target.click();
+  const picker = page.getByTestId('agent-picker');
+  await expect(picker.getByText('The session that used this board last: now Board session')).toBeVisible();
+  await expect(picker.getByText("Haven't opened this board")).toBeVisible();
+  await picker.getByText('Other session').click();
+  await expect(picker).toBeHidden();
+  await expect(target).toHaveText('Other session');
+  await expect(target).toHaveAttribute('aria-pressed', 'true');
+
+  await rightClick(page, 230, 290);
+  await page.getByTestId('handoff-menu').getByRole('button', { name: 'Send to agent' }).click();
+  await expect.poll(() => other.got.length).toBe(1);
+  expect(onBoard.got).toHaveLength(0);
+  await expect(page.getByText('Sent to Other session', { exact: true })).toBeVisible();
+
+  // The picked session closes: back on auto, and the human is told.
+  other.close();
+  await expect(target).toHaveText('Board session');
+  await expect(page.getByText('Other session closed; Send to agent is back on auto')).toBeVisible();
+  onBoard.close();
 });

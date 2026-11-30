@@ -2,7 +2,7 @@ import { Excalidraw, Footer, MainMenu, WelcomeScreen, useDevice } from '@excalid
 import type { ExcalidrawImperativeAPI, UIOptions } from '@excalidraw/excalidraw/types';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { drawDefaults } from '../../src/shared/preferences';
-import type { BoardPreference, ThemeChoice } from '../../src/shared/protocol';
+import type { AgentTargets, BoardPreference, ThemeChoice } from '../../src/shared/protocol';
 import { readConfig, storage, type ThemePreference } from './config';
 import type { LinkStatus } from './connection';
 import { createFollower } from './follow';
@@ -11,6 +11,7 @@ import { startLive, type Live } from './live';
 import { leaveDeadProxy } from './proxy';
 import { SAVE_ICON, SaveForm } from './SaveForm';
 import { SendToAgent } from './SendToAgent';
+import { sessionNames } from './sessions';
 import { StatusPill } from './StatusPill';
 
 const FOLLOW_KEY = 'whiteboard-mcp:follow';
@@ -60,6 +61,9 @@ export function App() {
   const [follow, setFollow] = useState(() => storage.get(FOLLOW_KEY) !== '0');
   const [title, setTitle] = useState('');
   const [preferences, setPreferences] = useState<BoardPreference[]>([]);
+  const [targets, setTargets] = useState<AgentTargets>({ sessions: [] });
+  const namesRef = useRef(new Map<string, string>());
+  namesRef.current = useMemo(() => sessionNames(targets.sessions), [targets]);
   const appliedTools = useRef('');
   const [saving, setSaving] = useState(false);
   const closeSave = useCallback(() => setSaving(false), []);
@@ -92,6 +96,10 @@ export function App() {
           appliedTools.current = key;
           api.updateScene({ appState: tools as never });
         }
+      },
+      agents: (next, lost) => {
+        setTargets(next);
+        if (lost) api.setToast({ message: `${namesRef.current.get(lost.key) ?? lost.name ?? 'The picked session'} closed; Send to agent is back on auto`, closable: true });
       },
       dark: () => themeRef.current === 'dark',
       fellBack: () => void leaveDeadProxy(config.directPage),
@@ -169,6 +177,13 @@ export function App() {
         return true;
       }}
       onAddPreference={(p) => live.current?.addPreference(p) ?? Promise.reject(new Error('offline'))}
+      targets={targets}
+      onPickAgent={(key) => {
+        if (!live.current?.setTarget(key)) return false;
+        // Show it now; the daemon's answer confirms it (or shows auto, if that session just left).
+        setTargets((t) => (key === null ? (({ pinned: _p, ...rest }) => rest)(t) : { ...t, pinned: key }));
+        return true;
+      }}
     />
   ) : (
     <div className="xl-pill xl-pill--error" role="status">
@@ -204,7 +219,7 @@ export function App() {
           {saving && <SaveForm initialName={title} onSave={save} onClose={closeSave} />}
         </Chrome>
       </Excalidraw>
-      {api && config.canvasId && <SendToAgent api={api} send={(h) => live.current?.handoff(h) ?? Promise.reject(new Error('offline'))} />}
+      {api && config.canvasId && <SendToAgent api={api} send={(h) => live.current?.handoff(h) ?? Promise.reject(new Error('offline'))} nameOf={(key) => namesRef.current.get(key)} />}
     </div>
   );
 }

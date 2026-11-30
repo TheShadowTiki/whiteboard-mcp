@@ -1,7 +1,7 @@
 import { CaptureUpdateAction, FONT_FAMILY, restoreElements } from '@excalidraw/excalidraw';
 import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types';
 import type { BinaryFileData, BinaryFiles, ExcalidrawImperativeAPI } from '@excalidraw/excalidraw/types';
-import type { Actor, BinaryFile, BoardPreference, CanvasSnapshot, ExElement, Handoff, HandoffResult, NewPreference, Preference, SavedSummary, ServerMessage, ViewerPrefs, ViewerRequestType } from '../../src/shared/protocol';
+import type { Actor, AgentSession, AgentTargets, BinaryFile, BoardPreference, CanvasSnapshot, ExElement, Handoff, HandoffResult, NewPreference, Preference, SavedSummary, ServerMessage, ViewerPrefs, ViewerRequestType } from '../../src/shared/protocol';
 import { connect, type LinkStatus } from './connection';
 import { pulseHighlight } from './highlight';
 import { handleRequest, type RequestContext } from './requests';
@@ -18,6 +18,8 @@ export interface LiveEvents {
   prefs(prefs: ViewerPrefs): void;
   /** This board's preferences, on connect and after every change. */
   preferences(list: BoardPreference[]): void;
+  /** The sessions this tab can send to; `lost`: its pinned session went away, so it's back on auto. */
+  agents(targets: AgentTargets, lost?: AgentSession): void;
   dark(): boolean;
   /** Synced through the daemon's own address because the page's failed; local edits have left the page. */
   fellBack(): void;
@@ -34,11 +36,19 @@ export interface Live {
   /** Adds a preference, for every board or only this one. */
   addPreference(preference: NewPreference): Promise<Preference>;
   /** "Send to agent": edits not sent yet go first, so the agent sees them. Resolves with where it went. */
-  handoff(h: Handoff): Promise<HandoffResult>;
+  handoff(h: Handoff): Promise<HandoffOutcome>;
+  /** Pins this tab's handoffs to a session, or back to auto (null); false when offline. */
+  setTarget(key: string | null): boolean;
   stop(): void;
 }
 
 type El = ExcalidrawElement;
+
+export interface HandoffOutcome {
+  result: HandoffResult;
+  /** The session that got it. */
+  agent?: AgentSession;
+}
 
 const SEND_INTERVAL_MS = 100;
 const FONT_TIMEOUT_MS = 3000;
@@ -83,13 +93,13 @@ export function startLive(api: ExcalidrawImperativeAPI, wsUrls: string[], ev: Li
   let cancelHighlight: (() => void) | undefined;
   let pendingSave: { resolve(saved: SavedSummary): void; reject(err: Error): void; timer: ReturnType<typeof setTimeout> } | undefined;
 
-  const pendingHandoffs = new Map<string, { resolve(result: HandoffResult): void; reject(err: Error): void; timer: ReturnType<typeof setTimeout> }>();
-  const settleHandoff = (reqId: string, outcome: { result: HandoffResult } | { error: string }) => {
+  const pendingHandoffs = new Map<string, { resolve(outcome: HandoffOutcome): void; reject(err: Error): void; timer: ReturnType<typeof setTimeout> }>();
+  const settleHandoff = (reqId: string, outcome: HandoffOutcome | { error: string }) => {
     const p = pendingHandoffs.get(reqId);
     if (!p) return;
     pendingHandoffs.delete(reqId);
     clearTimeout(p.timer);
-    if ('result' in outcome) p.resolve(outcome.result);
+    if ('result' in outcome) p.resolve(outcome);
     else p.reject(new Error(outcome.error));
   };
   const failHandoffs = (error: string) => {
@@ -220,7 +230,11 @@ export function startLive(api: ExcalidrawImperativeAPI, wsUrls: string[], ev: Li
       case 'saved':
         return settleSave(msg.ok ? { saved: msg.saved } : { error: msg.error });
       case 'handoff':
-        return settleHandoff(msg.reqId, msg.ok ? { result: msg.result } : { error: msg.error });
+        return settleHandoff(msg.reqId, msg.ok ? { result: msg.result, ...(msg.agent ? { agent: msg.agent } : {}) } : { error: msg.error });
+      case 'agents': {
+        const { t: _t, lost, ...targets } = msg;
+        return ev.agents(targets, lost);
+      }
       case 'preferences':
         return ev.preferences(msg.preferences);
       case 'preferenceAdded':
@@ -267,6 +281,7 @@ export function startLive(api: ExcalidrawImperativeAPI, wsUrls: string[], ev: Li
       });
     },
     setPreference: (id, active) => conn.send({ t: 'preference', id, active }),
+    setTarget: (key) => conn.send({ t: 'target', key }),
     addPreference(preference) {
       if (!conn.isOpen()) return Promise.reject(new Error('offline'));
       const reqId = `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
