@@ -12,13 +12,16 @@ import {
   API,
   CANVAS_ID_PATTERN,
   VIEWER_META,
+  VIEWER_PEEK,
   parseViewerPath,
   type Actor,
+  type BoardPeek,
   type AgentSession,
   type AgentTargets,
   type ApplyResponse,
   type BinaryFile,
   type CanvasMeta,
+  type CanvasSummary,
   type BoardPreference,
   type Handoff,
   type SavedSummary,
@@ -30,6 +33,7 @@ import {
 import { HandoffInputError, parseBoards, parseHandoff } from '../shared/handoff.js';
 import { resolvePreferences } from '../shared/preferences.js';
 import { PreferenceStore } from './preferences.js';
+import { uniqueBoardId } from '../shared/ids.js';
 import { loadPrefs, parsePrefs, savePrefs } from './prefs.js';
 import { SavedStore } from './saved.js';
 import { MAX_SEARCH_LIMIT } from './search.js';
@@ -434,6 +438,20 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     return broadcastApplied(canvasId, store.apply(canvasId, elements, actor, files), actor, files, except);
   }
 
+  /** The board a viewer nests in its own: an existing one by id, or a new one with the parent's workspace. */
+  function nestBoard(parentId: string, board: unknown, title: unknown): CanvasSummary {
+    if (board !== undefined) {
+      if (typeof board !== 'string' || !CANVAS_ID_PATTERN.test(board) || !store.has(board)) throw new ValidationError('no such board');
+      if (board === parentId) throw new ValidationError('a board cannot contain itself');
+      return store.summaryOf(board);
+    }
+    const name = typeof title === 'string' ? title.trim() : '';
+    if (!name) throw new ValidationError('a new board needs a title');
+    const id = uniqueBoardId(name, (id) => store.has(id));
+    const workspace = store.has(parentId) ? store.summaryOf(parentId).workspace : undefined;
+    return store.ensure(id, { title: name, ...(workspace ? { workspace } : {}) });
+  }
+
   /** Saves a frozen copy of the board to the library, named after the board unless a name is given. */
   function saveBoard(canvasId: string, name: unknown): SavedSummary {
     const snap = store.snapshot(canvasId);
@@ -781,6 +799,25 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     throw new HttpError(404, 'not_found');
   }
 
+  /** A nested board's scene for its preview inside a parent board (never creates the board). */
+  function peekBoard(res: ServerResponse, url: URL, token: string, rawId: string): void {
+    if (!tokenMatches(token)) return sendJson(res, 401, { error: 'unauthorized' });
+    let id: string;
+    try {
+      id = decodeURIComponent(rawId);
+    } catch {
+      throw new HttpError(400, 'invalid board id');
+    }
+    if (!CANVAS_ID_PATTERN.test(id)) throw new HttpError(400, 'invalid board id');
+    if (!store.has(id)) return sendJson(res, 200, { id, title: id, rev: -1, exists: false } satisfies BoardPeek);
+    const known = Number(url.searchParams.get('rev'));
+    const summary = store.summaryOf(id);
+    const snap = store.snapshot(id);
+    const peek: BoardPeek = { id, title: summary.title, rev: snap.rev, exists: true };
+    if (!(Number.isInteger(known) && url.searchParams.has('rev') && known === snap.rev)) Object.assign(peek, { elements: snap.elements, files: snap.files });
+    sendJson(res, 200, peek);
+  }
+
   async function serveStatic(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     if (req.method !== 'GET' && req.method !== 'HEAD') return sendText(res, 405, 'method not allowed');
     // An in-app preview given only host and port lands here; the page tells the agent looking at it what to open.
@@ -789,6 +826,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     if (legacy) return redirectLegacyViewer(res, url, legacy);
     const viewer = parseViewerPath(url.pathname);
     if (viewer && !CANVAS_ID_PATTERN.test(viewer.canvasId)) return sendText(res, 404, 'not found');
+    if (viewer?.rest.startsWith(VIEWER_PEEK)) return peekBoard(res, url, viewer.token, viewer.rest.slice(VIEWER_PEEK.length));
     const path = viewer ? `/${viewer.rest}` : url.pathname;
     const isViewer = viewer?.rest === '';
     let file: string;
@@ -929,6 +967,22 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
             send(viewer, { t: 'preferenceAdded', reqId, ok: false, error: err.message });
           }
           return;
+        }
+        case 'nest': {
+          // The viewer waits for this answer, so every failure gets one too.
+          const reqId = typeof msg.reqId === 'string' && msg.reqId && msg.reqId.length <= MAX_REQ_ID ? msg.reqId : undefined;
+          if (!reqId) throw new ValidationError(`reqId must be a string of at most ${MAX_REQ_ID} characters`);
+          try {
+            return send(viewer, { t: 'nested', reqId, ok: true, board: nestBoard(viewer.canvasId, msg.board, msg.title) });
+          } catch (err) {
+            if (!(err instanceof ValidationError)) throw err;
+            return send(viewer, { t: 'nested', reqId, ok: false, error: err.message });
+          }
+        }
+        case 'boards': {
+          const reqId = typeof msg.reqId === 'string' && msg.reqId && msg.reqId.length <= MAX_REQ_ID ? msg.reqId : undefined;
+          if (!reqId) throw new ValidationError(`reqId must be a string of at most ${MAX_REQ_ID} characters`);
+          return send(viewer, { t: 'boards', reqId, boards: store.list().sort((a, b) => b.updatedAt - a.updatedAt) });
         }
         case 'handoff': {
           // The viewer waits for this answer, so every failure gets one too.

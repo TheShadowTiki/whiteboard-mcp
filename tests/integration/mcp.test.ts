@@ -151,6 +151,23 @@ describe('MCP server over stdio (SDK client)', () => {
     expect(read.text).toMatch(/^Board "How MCP works" rev \d+/);
   });
 
+  it('nests a board: creates the child, links it, and lists it on read', async () => {
+    const draw = await call(client, 'canvas_draw', { elements: [{ id: 'kid', type: 'board', label: 'Deep Dive', x: 0, y: 600 }] });
+    expect(draw.result.isError).toBeFalsy();
+    expect(draw.text).toContain('Created: kid');
+    expect(draw.text).toContain('New nested boards: "Deep Dive" [deep-dive]');
+    expect(draw.text).toMatch(/board "kid" nested board \[deep-dive\]/);
+    const again = await call(client, 'canvas_draw', { elements: [{ id: 'kid2', type: 'board', board: 'deep dive', x: 600, y: 600 }] });
+    expect(again.text).not.toContain('New nested boards');
+    expect(again.text).toMatch(/nested board \[deep-dive\]/);
+    const read = await call(client, 'canvas_read');
+    expect(read.text).toContain('Nested boards (canvas_open {board:"<id>"} to draw inside one): "Deep Dive" [deep-dive, 0 elements]');
+    const self = await call(client, 'canvas_draw', { elements: [{ id: 'loop', type: 'board', board: canvasId }] });
+    expect(self.result.isError).toBe(true);
+    expect(self.text).toContain('cannot contain itself');
+    await call(client, 'canvas_delete', { ids: ['kid', 'kid2'] });
+  });
+
   it('moves an element when the same id is drawn again', async () => {
     const draw = await call(client, 'canvas_draw', { elements: [{ id: 'a', x: 0, y: 200 }] });
     expect(draw.text).toContain('Updated: a');

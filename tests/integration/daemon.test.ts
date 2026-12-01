@@ -199,6 +199,43 @@ describe('rest api', () => {
     expect((await api(d, '/api/canvases/demo', { method: 'DELETE' })).status).toBe(404);
   });
 
+  it('serves a nested board preview relative to a viewer page, with the token, without creating boards', async () => {
+    const d = await start();
+    await apiJson(d, '/api/canvases/child', { method: 'PUT', body: { title: 'Child' } });
+    await apiJson(d, '/api/canvases/child/elements', { body: { elements: [el('a')] } });
+    const peek = await raw(d, `/c/parent/${d.token}/peek/child`, { host: `127.0.0.1:${d.port}` });
+    expect(peek.status).toBe(200);
+    expect(JSON.parse(peek.body)).toMatchObject({ id: 'child', title: 'Child', rev: 1, exists: true, elements: [{ id: 'a' }], files: {} });
+    const same = JSON.parse((await raw(d, `/c/parent/${d.token}/peek/child?rev=1`, { host: `127.0.0.1:${d.port}` })).body);
+    expect(same).toEqual({ id: 'child', title: 'Child', rev: 1, exists: true });
+    expect(JSON.parse((await raw(d, `/c/parent/${d.token}/peek/nope`, { host: `127.0.0.1:${d.port}` })).body)).toMatchObject({ id: 'nope', exists: false });
+    expect((await apiJson(d, '/api/canvases')).body.map((c: { id: string }) => c.id)).toEqual(['child']);
+    expect((await raw(d, `/c/parent/wrong/peek/child`, { host: `127.0.0.1:${d.port}` })).status).toBe(401);
+    expect((await raw(d, `/c/parent/${d.token}/peek/Bad%20Id`, { host: `127.0.0.1:${d.port}` })).status).toBe(400);
+  });
+
+  it('lets a viewer nest a new or existing board and list boards', async () => {
+    const d = await start();
+    await apiJson(d, '/api/canvases/parent', { method: 'PUT', body: { title: 'Parent', workspace: '/w' } });
+    await apiJson(d, '/api/canvases/old', { method: 'PUT', body: { title: 'Old' } });
+    const v = await viewer(d, 'parent');
+    v.send({ t: 'nest', reqId: 'r1', title: 'Deep dive' });
+    expect(await v.take('nested', (m) => m.reqId === 'r1')).toMatchObject({ ok: true, board: { id: 'deep-dive', title: 'Deep dive', workspace: '/w' } });
+    v.send({ t: 'nest', reqId: 'r2', title: 'Deep dive' });
+    expect(await v.take('nested', (m) => m.reqId === 'r2')).toMatchObject({ ok: true, board: { id: 'deep-dive-2' } });
+    v.send({ t: 'nest', reqId: 'r3', board: 'old' });
+    expect(await v.take('nested', (m) => m.reqId === 'r3')).toMatchObject({ ok: true, board: { id: 'old', title: 'Old' } });
+    v.send({ t: 'nest', reqId: 'r4', board: 'parent' });
+    expect(await v.take('nested', (m) => m.reqId === 'r4')).toMatchObject({ ok: false, error: 'a board cannot contain itself' });
+    v.send({ t: 'nest', reqId: 'r5', board: 'missing' });
+    expect(await v.take('nested', (m) => m.reqId === 'r5')).toMatchObject({ ok: false, error: 'no such board' });
+    v.send({ t: 'nest', reqId: 'r6', title: '  ' });
+    expect(await v.take('nested', (m) => m.reqId === 'r6')).toMatchObject({ ok: false });
+    v.send({ t: 'boards', reqId: 'r7' });
+    const list = await v.take('boards', (m) => m.reqId === 'r7');
+    expect(list.boards.map((b) => b.id).sort()).toEqual(['deep-dive', 'deep-dive-2', 'old', 'parent']);
+  });
+
   it('maps bad input to 400/404/405 with an error body', async () => {
     const d = await start();
     expect(await apiJson(d, '/api/canvases/c1/elements', { body: '{nope' })).toEqual({ status: 400, body: { error: 'invalid_json' } });

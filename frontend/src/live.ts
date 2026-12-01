@@ -1,7 +1,7 @@
 import { CaptureUpdateAction, FONT_FAMILY, restoreElements } from '@excalidraw/excalidraw';
 import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types';
 import type { BinaryFileData, BinaryFiles, ExcalidrawImperativeAPI } from '@excalidraw/excalidraw/types';
-import type { Actor, AgentSession, AgentTargets, BinaryFile, BoardPreference, CanvasSnapshot, ExElement, Handoff, HandoffResult, NewPreference, Preference, SavedSummary, ServerMessage, ViewerPrefs, ViewerRequestType } from '../../src/shared/protocol';
+import type { Actor, AgentSession, AgentTargets, BinaryFile, BoardPreference, CanvasSnapshot, CanvasSummary, ClientMessage, ExElement, Handoff, HandoffResult, NewPreference, Preference, SavedSummary, ServerMessage, ViewerPrefs, ViewerRequestType } from '../../src/shared/protocol';
 import { connect, type LinkStatus } from './connection';
 import { pulseHighlight } from './highlight';
 import { handleRequest, type RequestContext } from './requests';
@@ -39,6 +39,10 @@ export interface Live {
   handoff(h: Handoff): Promise<HandoffOutcome>;
   /** Pins this tab's handoffs to a session, or back to auto (null); false when offline. */
   setTarget(key: string | null): boolean;
+  /** A board to nest in this one: an existing `board` id, or a new board titled `title`. */
+  nest(req: { board: string } | { title: string }): Promise<CanvasSummary>;
+  /** Every live board, newest first, to pick one to nest. */
+  boards(): Promise<CanvasSummary[]>;
   stop(): void;
 }
 
@@ -116,6 +120,28 @@ export function startLive(api: ExcalidrawImperativeAPI, wsUrls: string[], ev: Li
   };
   const failAdds = (error: string) => {
     for (const reqId of [...pendingAdds.keys()]) settleAdd(reqId, { error });
+  };
+
+  // Request/answer pairs for nesting boards, by reqId.
+  const pendingAsks = new Map<string, { resolve(value: unknown): void; reject(err: Error): void; timer: ReturnType<typeof setTimeout> }>();
+  const settleAsk = (reqId: string, outcome: { value: unknown } | { error: string }) => {
+    const p = pendingAsks.get(reqId);
+    if (!p) return;
+    pendingAsks.delete(reqId);
+    clearTimeout(p.timer);
+    if ('value' in outcome) p.resolve(outcome.value);
+    else p.reject(new Error(outcome.error));
+  };
+  const failAsks = (error: string) => {
+    for (const reqId of [...pendingAsks.keys()]) settleAsk(reqId, { error });
+  };
+  const ask = <T,>(msg: (reqId: string) => ClientMessage): Promise<T> => {
+    if (!conn.isOpen()) return Promise.reject(new Error('offline'));
+    const reqId = `n${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    return new Promise<T>((resolve, reject) => {
+      pendingAsks.set(reqId, { resolve: resolve as (v: unknown) => void, reject, timer: setTimeout(() => settleAsk(reqId, { error: 'timed out' }), SAVE_TIMEOUT_MS) });
+      if (!conn.send(msg(reqId))) settleAsk(reqId, { error: 'offline' });
+    });
   };
 
   const settleSave = (outcome: { saved: SavedSummary } | { error: string }) => {
@@ -237,6 +263,10 @@ export function startLive(api: ExcalidrawImperativeAPI, wsUrls: string[], ev: Li
       }
       case 'preferences':
         return ev.preferences(msg.preferences);
+      case 'nested':
+        return settleAsk(msg.reqId, msg.ok ? { value: msg.board } : { error: msg.error });
+      case 'boards':
+        return settleAsk(msg.reqId, { value: msg.boards });
       case 'preferenceAdded':
         return settleAdd(msg.reqId, msg.ok ? { preference: msg.preference } : { error: msg.error });
       case 'error':
@@ -250,6 +280,7 @@ export function startLive(api: ExcalidrawImperativeAPI, wsUrls: string[], ev: Li
       settleSave({ error: 'connection lost' });
       failHandoffs('connection lost');
       failAdds('connection lost');
+      failAsks('connection lost');
     }
     ev.status(status);
   });
@@ -300,12 +331,15 @@ export function startLive(api: ExcalidrawImperativeAPI, wsUrls: string[], ev: Li
         if (!conn.send({ t: 'handoff', reqId, ...h })) settleHandoff(reqId, { error: 'offline' });
       });
     },
+    nest: (req) => ask<CanvasSummary>((reqId) => ({ t: 'nest', reqId, ...req })),
+    boards: () => ask<CanvasSummary[]>((reqId) => ({ t: 'boards', reqId })),
     stop() {
       throttle.flush();
       throttle.cancel();
       settleSave({ error: 'viewer closed' });
       failHandoffs('viewer closed');
       failAdds('viewer closed');
+      failAsks('viewer closed');
       stopped = true;
       offChange();
       document.removeEventListener('visibilitychange', onVisibility);

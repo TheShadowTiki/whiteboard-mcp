@@ -1,4 +1,4 @@
-import type { Actor, ChangeRecord, ExElement } from './protocol.js';
+import { parseBoardLink, type Actor, type ChangeRecord, type ExElement } from './protocol.js';
 
 interface Binding {
   elementId?: string;
@@ -98,6 +98,8 @@ class Scene {
       body = `${head} ${quote(textOf(el))} ${pos}`;
     } else if (el.type === 'freedraw') {
       body = `${head} hand sketch ${pos} ${size}`;
+    } else if (el.type === 'embeddable' && parseBoardLink(el.link)) {
+      return `board ${JSON.stringify(el.id)} nested board [${parseBoardLink(el.link)}] ${pos} ${size}${attrs({ ...el, link: null })}`;
     } else if (FRAMES.has(el.type)) {
       const kids = this.members(el);
       body = `${head}${this.label(el)} ${pos} ${size}${kids.length ? ` contains: ${kids.join(', ')}` : ' (empty)'}`;
