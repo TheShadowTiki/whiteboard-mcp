@@ -1,6 +1,6 @@
-import type { ExElement } from './protocol.js';
+import { boardLink, parseBoardLink, type ExElement } from './protocol.js';
 
-export type ShapeType = 'rectangle' | 'ellipse' | 'diamond' | 'text' | 'arrow' | 'line' | 'frame' | 'freedraw';
+export type ShapeType = 'rectangle' | 'ellipse' | 'diamond' | 'text' | 'arrow' | 'line' | 'frame' | 'freedraw' | 'board';
 
 export interface ElementSpec {
   id?: string;
@@ -33,6 +33,8 @@ export interface ElementSpec {
   groupIds?: string[];
   locked?: boolean;
   link?: string;
+  /** type board: id of the nested board it shows and opens. */
+  board?: string;
 }
 
 /** Drawing defaults for new elements (the board's mechanical preferences); a spec's own values win. */
@@ -124,7 +126,7 @@ export const PALETTE: Record<string, { stroke: string; fill: string }> = {
 
 export const ELEMENT_SPEC_FIELDS: Record<keyof ElementSpec, string> = {
   id: 'Readable id (letters, digits, _ . : -). Reuse an existing id to update that element; omit to auto-generate.',
-  type: 'rectangle | ellipse | diamond | text | arrow | line | frame | freedraw. Required to create; cannot be changed.',
+  type: 'rectangle | ellipse | diamond | text | arrow | line | frame | freedraw | board (a nested board: live preview, click to open). Required to create; cannot be changed.',
   x: 'Left edge in canvas px (for arrow/line/freedraw: origin of points).',
   y: 'Top edge in canvas px.',
   width: 'Width in px. Shapes auto-size to their label when omitted.',
@@ -152,10 +154,13 @@ export const ELEMENT_SPEC_FIELDS: Record<keyof ElementSpec, string> = {
   groupIds: 'Group ids; elements sharing a group id move together.',
   locked: 'Lock the element against editing in the canvas.',
   link: 'URL attached to the element.',
+  board: 'type board: id or title of the nested board to show; a new board is made when none matches.',
 };
 
 const ID_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/;
-const SHAPES = new Set<string>(['rectangle', 'ellipse', 'diamond', 'text', 'arrow', 'line', 'frame', 'freedraw']);
+const SHAPES = new Set<string>(['rectangle', 'ellipse', 'diamond', 'text', 'arrow', 'line', 'frame', 'freedraw', 'board']);
+/** A spec's type as stored: a nested board is an Excalidraw embeddable. */
+const storedType = (type: string): string => (type === 'board' ? 'embeddable' : type);
 const BINDABLE = new Set(['rectangle', 'ellipse', 'diamond', 'text', 'image', 'frame', 'magicframe', 'iframe', 'embeddable']);
 const LABELLED = new Set(['rectangle', 'ellipse', 'diamond', 'arrow']);
 const ARROWHEADS = new Set(['arrow', 'bar', 'dot', 'circle', 'circle_outline', 'triangle', 'triangle_outline', 'diamond', 'diamond_outline', 'crowfoot_one', 'crowfoot_many', 'crowfoot_one_or_many']);
@@ -574,6 +579,16 @@ class Session {
         if (spec.frame !== undefined) this.setFrame(el, spec.frame);
         return true;
       }
+      case 'board': {
+        const child = parseBoardLink(boardLink(spec.board ?? ''));
+        if (!child) {
+          this.warn(`${id}: board needs the nested board's id in "board" (lowercase letters, digits, -); skipped`);
+          return false;
+        }
+        el = this.put(this.base(id, 'embeddable', { x, y, width: w ?? 480, height: h ?? 320, roughness: 0, strokeColor: '#868e96', roundness: { type: 3 }, ...style, link: boardLink(child) }));
+        this.setFrame(el, spec.frame);
+        return true;
+      }
       case 'freedraw': {
         const pts = this.points(spec.points, id);
         if (!pts) {
@@ -629,6 +644,11 @@ class Session {
     const before = [cur.x, cur.y, cur.width, cur.height].join();
     const el = this.edit(id);
     Object.assign(el, this.style(spec, id));
+    if (spec.board !== undefined) {
+      const child = el.type === 'embeddable' ? parseBoardLink(boardLink(spec.board)) : undefined;
+      if (child) el.link = boardLink(child);
+      else this.warn(`${id}: ${el.type === 'embeddable' ? `invalid board id ${JSON.stringify(spec.board)}` : 'only board elements take "board"'}; ignored`);
+    }
     const x = this.num(spec.x, 'x', id);
     const y = this.num(spec.y, 'y', id);
     const w = this.num(spec.width, 'width', id, true);
@@ -808,7 +828,7 @@ export function buildElements(specs: ElementSpec[], scene: ExElement[], opts: Bu
       if (isLinear({ type }) !== linearPass) return;
       const cur = s.live(id);
       if (cur) {
-        if (spec.type !== undefined && spec.type !== cur.type) s.warn(`${id}: cannot change type from ${cur.type} to ${spec.type}; delete and recreate instead`);
+        if (spec.type !== undefined && storedType(spec.type) !== cur.type) s.warn(`${id}: cannot change type from ${cur.type} to ${spec.type}; delete and recreate instead`);
         else ok[i] = s.update(spec, cur);
       } else if (!spec.type) s.warn(`${id}: no element with this id; "type" is required to create it`);
       else if (!SHAPES.has(spec.type)) s.warn(`${id}: unknown type "${spec.type}"`);

@@ -1,13 +1,17 @@
-import { Excalidraw, Footer, MainMenu, WelcomeScreen, useDevice } from '@excalidraw/excalidraw';
+import { CaptureUpdateAction, Excalidraw, Footer, MainMenu, WelcomeScreen, useDevice } from '@excalidraw/excalidraw';
 import type { ExcalidrawImperativeAPI, UIOptions } from '@excalidraw/excalidraw/types';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { buildElements } from '../../src/shared/elements';
 import { drawDefaults } from '../../src/shared/preferences';
-import type { AgentTargets, BoardPreference, ThemeChoice } from '../../src/shared/protocol';
+import { parseBoardLink, type AgentTargets, type BoardPreference, type ThemeChoice } from '../../src/shared/protocol';
 import { readConfig, storage, type ThemePreference } from './config';
 import type { LinkStatus } from './connection';
 import { createFollower } from './follow';
 import { Icon } from './Icon';
 import { startLive, type Live } from './live';
+import { boardPageUrl, trail, type TrailStep } from './boardNav';
+import { BoardCard } from './nested';
+import { NEST_ICON, NestForm, type NestChoice } from './NestForm';
 import { leaveDeadProxy } from './proxy';
 import { SAVE_ICON, SaveForm } from './SaveForm';
 import { SendToAgent } from './SendToAgent';
@@ -30,6 +34,7 @@ function toolDefaults(prefs: BoardPreference[]) {
 }
 
 const isSaveKey = (e: KeyboardEvent) => (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's';
+const isNestKey = (e: KeyboardEvent) => e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyB';
 const isThemeKey = (e: KeyboardEvent) => e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyD';
 const UI_OPTIONS: Partial<UIOptions> = {
   canvasActions: { loadScene: false, saveToActiveFile: false, toggleTheme: true, saveAsImage: true },
@@ -155,6 +160,78 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey, true);
   }, [pickTheme]);
 
+  // Nested boards: opening one leaves a step behind so the child can offer the way back up.
+  const [up] = useState<TrailStep | undefined>(() => (config.canvasId ? trail.at(config.canvasId).at(-1) : undefined));
+  const titleRef = useRef(title);
+  titleRef.current = title;
+  const openBoard = useCallback(
+    (id: string) => {
+      const url = boardPageUrl(id, window.location, config.directPage);
+      if (!url) return void api?.setToast({ message: `Can't open board "${id}" from this view; ask your agent to open it.`, closable: true });
+      if (config.canvasId) trail.write([...trail.at(config.canvasId), { id: config.canvasId, title: titleRef.current || config.canvasId, url: window.location.href }]);
+      window.location.assign(url);
+    },
+    [api, config],
+  );
+  // Nesting a board by hand: the form, then a card placed beside the selected shape or in the middle of the view.
+  const [nesting, setNesting] = useState<string | undefined>();
+  const closeNest = useCallback(() => setNesting(undefined), []);
+  const startNest = useCallback(() => {
+    if (!api) return;
+    const st = api.getAppState();
+    const scene = api.getSceneElements();
+    const picked = scene.filter((el) => st.selectedElementIds[el.id]);
+    const shape = picked.length === 1 ? picked[0]! : undefined;
+    // The selected shape's words make a good title for the board that explains it.
+    const label = !shape ? undefined : shape.type === 'text' ? shape : scene.find((el) => el.type === 'text' && el.containerId === shape.id);
+    // originalText: Excalidraw breaks a wrapped label's `text` into lines.
+    setNesting(label?.type === 'text' ? (label.originalText || label.text).replace(/\s+/g, ' ').trim() : '');
+  }, [api]);
+  const loadBoards = useCallback(() => live.current?.boards() ?? Promise.reject(new Error('offline')), []);
+  const nest = async (choice: NestChoice) => {
+    try {
+      if (!api || !live.current) throw new Error('offline');
+      const board = await live.current.nest(choice);
+      const st = api.getAppState();
+      const scene = api.getSceneElements();
+      const picked = scene.filter((el) => st.selectedElementIds[el.id]);
+      const beside = picked.length === 1 && !(picked[0]!.type === 'text' && picked[0]!.containerId) ? picked[0]! : undefined;
+      const [w, h] = [480, 320];
+      const x = beside ? beside.x + beside.width + 60 : st.width / 2 / st.zoom.value - st.scrollX - w / 2;
+      const y = beside ? beside.y : st.height / 2 / st.zoom.value - st.scrollY - h / 2;
+      const built = buildElements([{ type: 'board', board: board.id, x: Math.round(x), y: Math.round(y), width: w, height: h }], scene as never);
+      const card = built.elements[0];
+      if (!card) throw new Error(built.warnings[0] ?? 'could not add the board');
+      api.updateScene({
+        elements: [...api.getSceneElementsIncludingDeleted(), card as never],
+        appState: { selectedElementIds: { [card.id]: true } } as never,
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      api.setToast({ message: `Added "${board.title === board.id ? board.id : board.title}". Click it, then Open board.`, duration: SAVED_TOAST_MS });
+      setNesting(undefined);
+    } catch (err) {
+      api?.setToast({ message: `Not added: ${err instanceof Error ? err.message : String(err)}`, closable: true });
+      throw err;
+    }
+  };
+  useEffect(() => {
+    if (!config.canvasId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!isNestKey(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      startNest();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [config, startNest]);
+
+  const goUp = useCallback(() => {
+    if (!up) return;
+    trail.write(trail.read().filter((s) => s !== up && s.id !== up.id));
+    window.location.assign(up.url);
+  }, [up]);
+
   const toggleFollow = () => {
     setFollow((on) => {
       storage.set(FOLLOW_KEY, on ? '0' : '1');
@@ -193,11 +270,35 @@ export function App() {
 
   return (
     <div className="xl-root">
-      <Excalidraw excalidrawAPI={setApi} theme={theme} name={config.canvasId || 'canvas'} UIOptions={UI_OPTIONS} aiEnabled={false}>
+      <Excalidraw
+        excalidrawAPI={setApi}
+        theme={theme}
+        name={config.canvasId || 'canvas'}
+        UIOptions={UI_OPTIONS}
+        aiEnabled={false}
+        validateEmbeddable={(link) => (parseBoardLink(link) ? true : undefined)}
+        renderEmbeddable={(el, appState) => {
+          const id = parseBoardLink(el.link);
+          if (!id) return null;
+          const active = appState.activeEmbeddable?.element.id === el.id && appState.activeEmbeddable.state === 'active';
+          return <BoardCard id={id} theme={theme} active={active} onOpen={() => openBoard(id)} />;
+        }}
+        onLinkOpen={(el, event) => {
+          const id = parseBoardLink(el.link);
+          if (!id) return;
+          event.preventDefault();
+          openBoard(id);
+        }}
+      >
         <MainMenu>
           {config.canvasId && (
             <MainMenu.Item icon={<Icon d={SAVE_ICON} size={16} />} shortcut={SAVE_SHORTCUT} onSelect={() => setSaving(true)} data-testid="save-to-library">
               Save to library
+            </MainMenu.Item>
+          )}
+          {config.canvasId && (
+            <MainMenu.Item icon={<Icon d={NEST_ICON} size={16} />} shortcut="Alt+Shift+B" onSelect={startNest} data-testid="nest-board">
+              Add nested board
             </MainMenu.Item>
           )}
           <MainMenu.DefaultItems.SaveAsImage />
@@ -215,8 +316,14 @@ export function App() {
           </WelcomeScreen.Center>
         </WelcomeScreen>
         <Chrome>
+          {up && (
+            <button type="button" className="xl-pill xl-up" onClick={goUp} title={`Back to "${up.title}"`} data-testid="board-up">
+              ↑ {up.title}
+            </button>
+          )}
           {pill}
           {saving && <SaveForm initialName={title} onSave={save} onClose={closeSave} />}
+          {nesting !== undefined && <NestForm here={config.canvasId} initialTitle={nesting} loadBoards={loadBoards} onNest={nest} onClose={closeNest} />}
         </Chrome>
       </Excalidraw>
       {api && config.canvasId && <SendToAgent api={api} send={(h) => live.current?.handoff(h) ?? Promise.reject(new Error('offline'))} nameOf={(key) => namesRef.current.get(key)} />}

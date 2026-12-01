@@ -275,6 +275,11 @@ export type ServerMessage =
    * went away, so this viewer is back on auto.
    */
   | ({ t: 'agents'; lost?: AgentSession } & AgentTargets)
+  /** Answers this viewer's own `nest`: the board to show inside this one. */
+  | { t: 'nested'; reqId: string; ok: true; board: CanvasSummary }
+  | { t: 'nested'; reqId: string; ok: false; error: string }
+  /** Answers this viewer's own `boards`: every live board, newest first. */
+  | { t: 'boards'; reqId: string; boards: CanvasSummary[] }
   | { t: 'error'; message: string };
 
 /** Messages sent by a browser viewer to the daemon over WebSocket. */
@@ -294,7 +299,11 @@ export type ClientMessage =
   /** Pins this viewer's handoffs to one session (a key from `agents`), or back to auto with null. */
   | { t: 'target'; key: string | null }
   /** "Send to agent": goes to the agent session on this board, else becomes a note. Answered with `handoff`. */
-  | ({ t: 'handoff'; reqId: string } & Handoff);
+  | ({ t: 'handoff'; reqId: string } & Handoff)
+  /** A board to nest in this one: an existing `board` id, or a new board titled `title`. Answered with `nested`. */
+  | { t: 'nest'; reqId: string; board?: string; title?: string }
+  /** Lists live boards to pick one to nest. Answered with `boards`. */
+  | { t: 'boards'; reqId: string };
 
 /** What an agent session says about itself, so the human can tell sessions apart in the picker. */
 export interface AgentIdentity {
@@ -396,6 +405,34 @@ export function parseViewerPath(pathname: string): { canvasId: string; token: st
 
 /** Canvas ids are URL- and filename-safe. */
 export const CANVAS_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/**
+ * Nested boards: an `embeddable` element whose link is `board:<id>` shows that board inside this one and
+ * opens it when clicked. The link names the board only, never the token, so exported scenes stay safe to share.
+ */
+export const BOARD_LINK_PREFIX = 'board:';
+export const boardLink = (id: string): string => `${BOARD_LINK_PREFIX}${id}`;
+/** The board a `board:<id>` link points at, or undefined for any other link. */
+export function parseBoardLink(link: unknown): string | undefined {
+  if (typeof link !== 'string' || !link.startsWith(BOARD_LINK_PREFIX)) return undefined;
+  const id = link.slice(BOARD_LINK_PREFIX.length);
+  return CANVAS_ID_PATTERN.test(id) ? id : undefined;
+}
+
+/**
+ * A child board's scene for the preview drawn inside its parent: `GET peek/<id>?rev=<n>` relative to the
+ * parent's viewer page (so it works behind a proxy too). Elements and files are left out when `rev` is current.
+ */
+export const VIEWER_PEEK = 'peek/';
+export interface BoardPeek {
+  id: string;
+  title: string;
+  rev: number;
+  /** False when no such board exists (yet). */
+  exists: boolean;
+  elements?: ExElement[];
+  files?: Record<string, BinaryFile>;
+}
 
 /**
  * Excalidraw's own reconciliation rule: the higher version wins; on a version

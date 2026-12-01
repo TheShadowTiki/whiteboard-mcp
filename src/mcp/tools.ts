@@ -8,10 +8,11 @@ import { ELEMENT_SPEC_FIELDS, buildElements, buildImage, deleteElements, type El
 import { HandoffInputError, idsInRegion, parseRegion, resolveIds } from '../shared/handoff.js';
 import { PREFERENCE_SETTING_NAMES, describePreferences, drawDefaults, preferencesKey } from '../shared/preferences.js';
 import { fitSize, imageInfo } from '../shared/image.js';
-import type { BoardPreference, CanvasSummary, ChangesResponse, ExElement, MermaidResult, Region, SavedSummary, ScreenshotResult } from '../shared/protocol.js';
+import { parseBoardLink, type BoardPreference, type CanvasSummary, type ChangesResponse, type ExElement, type MermaidResult, type Region, type SavedSummary, type ScreenshotResult } from '../shared/protocol.js';
 import { editorWindow, type EditorWindow } from './editor.js';
 import { closestBoards, findBoard, whereFrom } from './find.js';
 import { GUIDE } from './guide.js';
+import { uniqueBoardId } from '../shared/ids.js';
 import { openViewer } from './open.js';
 import { stripNulls, validate, type Schema } from './schema.js';
 import type { CanvasRef, Session } from './session.js';
@@ -190,7 +191,7 @@ function regionArg(value: unknown): Region | undefined {
 
 const regionName = (g: Region) => `Region (${Math.round(g.x)},${Math.round(g.y)}) ${Math.round(g.width)}×${Math.round(g.height)}`;
 
-const SHAPE_TYPES = ['rectangle', 'ellipse', 'diamond', 'text', 'arrow', 'line', 'frame', 'freedraw'];
+const SHAPE_TYPES = ['rectangle', 'ellipse', 'diamond', 'text', 'arrow', 'line', 'frame', 'freedraw', 'board'];
 const FIELD_SCHEMA: Record<keyof ElementSpec, Omit<Schema, 'description'>> = {
   id: { type: 'string' },
   type: { type: 'string', enum: SHAPE_TYPES },
@@ -221,6 +222,7 @@ const FIELD_SCHEMA: Record<keyof ElementSpec, Omit<Schema, 'description'>> = {
   groupIds: { type: 'array', items: { type: 'string' } },
   locked: { type: 'boolean' },
   link: { type: 'string' },
+  board: { type: 'string' },
 };
 
 const trimDesc = (s: string, max = 110): string => (s.length <= max ? s : `${s.slice(0, max - 1).replace(/\s+\S*$/, '')}…`);
@@ -414,6 +416,59 @@ async function boardPreferences(client: CanvasClient, board: string): Promise<Bo
   }
 }
 
+/**
+ * Points each board element's `board` at a live board: an id, else a title (this workspace first), else a new
+ * board named after it (or the element's label), created now so its preview shows at once.
+ */
+async function resolveBoards(client: CanvasClient, specs: ElementSpec[], parent: CanvasRef, workspace: string, scene: ExElement[]): Promise<{ specs: ElementSpec[]; made: CanvasSummary[] }> {
+  const existing = new Map(scene.map((el) => [el.id, el]));
+  const wants = specs.map((spec) => {
+    const isBoard = spec.type === 'board' || (spec.id !== undefined && existing.get(spec.id)?.type === 'embeddable');
+    if (!isBoard) return undefined;
+    if (spec.board !== undefined) return spec.board.trim();
+    // A new board element without "board" gets a new board named by its label.
+    return spec.type === 'board' && !existing.has(spec.id ?? '') ? (spec.label?.trim() ?? '') : undefined;
+  });
+  if (wants.every((w) => w === undefined)) return { specs, made: [] };
+  const all = await client.list();
+  const made: CanvasSummary[] = [];
+  const out: ElementSpec[] = [];
+  // One at a time: two elements naming the same new board must share it.
+  for (const [i, spec] of specs.entries()) {
+    const wanted = wants[i];
+    if (wanted === undefined) {
+      out.push(spec);
+      continue;
+    }
+    const name = spec.id ?? `element ${i}`;
+    if (!wanted) throw new ToolError(`${name}: a board element needs "board" (a board id or title) or a label to name a new board.`);
+    const hit = findBoard(all, wanted, workspace);
+    if ('several' in hit) throw new ToolError(`Several boards are titled "${wanted}": ${hit.several.map((b) => b.id).join(', ')}. Pass one id as "board".`);
+    let id = 'found' in hit ? hit.found.id : undefined;
+    if (!id) {
+      id = uniqueBoardId(wanted, (taken) => all.some((b) => b.id === taken));
+      const summary = await client.ensureCanvas(id, { title: spec.label?.trim() || wanted, workspace });
+      made.push(summary);
+      all.push(summary);
+    }
+    if (id === parent.id) throw new ToolError(`${name}: a board cannot contain itself.`);
+    out.push({ ...spec, board: id });
+  }
+  return { specs: out, made };
+}
+
+/** "Nested boards" line for the board elements among `elements`, with their titles. */
+async function nestedBoards(client: CanvasClient, elements: ExElement[]): Promise<string> {
+  const ids = [...new Set(elements.map((el) => (el.type === 'embeddable' && !el.isDeleted ? parseBoardLink(el.link) : undefined)).filter((id): id is string => !!id))];
+  if (!ids.length) return '';
+  const byId = new Map((await client.list()).map((b) => [b.id, b]));
+  const names = ids.map((id) => {
+    const b = byId.get(id);
+    return b ? `${b.title === b.id ? '(untitled)' : `"${b.title}"`} [${id}, ${plural(b.elementCount, 'element')}]` : `[${id}, not created yet]`;
+  });
+  return `Nested boards (canvas_open {board:"<id>"} to draw inside one): ${names.join('; ')}`;
+}
+
 async function drawOnce(client: CanvasClient, ref: CanvasRef, specs: ElementSpec[]) {
   const [snap, prefs] = await Promise.all([client.snapshot(ref.id), boardPreferences(client, ref.id)]);
   const built = buildElements(specs, snap.elements, { defaults: drawDefaults(prefs) });
@@ -481,6 +536,7 @@ export const TOOLS: Tool[] = [
         `${mine ? "This chat's board" : `Board from another chat${elsewhere ? ` (${elsewhere})` : ''}`}: ${boardName(ref)} [${ref.id}]. ${snap.viewers ? 'The human is watching it.' : shown}`,
         loaded && `Loaded a copy of saved board "${loaded.name}" [${loaded.id}]; the saved copy stays unchanged.`,
         snap.elements.length ? describeScene(snap.elements, { maxElements: 12 }) : 'The board is empty.',
+        await nestedBoards(client, snap.elements),
         others.length > 0 && `Other boards in this workspace (open one with board): ${others.map((b) => `${b.title === b.id ? '(untitled)' : b.title} [${b.id}, ${b.elementCount} el]`).join('; ')}`,
         !mine && 'Drawing now changes that board; canvas_open {board:"own"} switches back to this chat\'s board.',
         await ctx.preferencesNote(ref.id, true),
@@ -524,6 +580,7 @@ export const TOOLS: Tool[] = [
       return text(
         `Board ${boardName(ref)} rev ${ch.rev}, ${plural(snap.viewers, 'viewer')}.`,
         scene,
+        await nestedBoards(client, snap.elements),
         human ? `Human changes since your last read:\n${human}` : 'No human changes since your last read.',
         notes.length > 0 && `Notes from the human:\n${notes.map((n) => `- ${n.text}`).join('\n')}`,
       );
@@ -537,8 +594,9 @@ export const TOOLS: Tool[] = [
       const specs = args.elements as ElementSpec[];
       if (!specs.length) throw new ToolError('elements is empty: pass at least one element spec.');
       const { client, ref } = await ctx.canvas();
-      let { snap, built, res } = await drawOnce(client, ref, specs);
-      if (res.stale.length) ({ snap, built, res } = await drawOnce(client, ref, specs));
+      const boards = await resolveBoards(client, specs, ref, ctx.session.workspace, (await client.snapshot(ref.id)).elements);
+      let { snap, built, res } = await drawOnce(client, ref, boards.specs);
+      if (res.stale.length) ({ snap, built, res } = await drawOnce(client, ref, boards.specs));
       const before = new Set(snap.elements.map((el) => el.id));
       const created = built.ids.filter((id) => !before.has(id));
       const updated = built.ids.filter((id) => before.has(id));
@@ -553,6 +611,7 @@ export const TOOLS: Tool[] = [
         res.stale.length > 0 && `Not applied (the human edited them at the same moment, retry): ${res.stale.join(', ')}`,
         built.warnings.length > 0 && `Warnings:\n${built.warnings.map((w) => `- ${w}`).join('\n')}`,
         built.ids.length > 0 && describeScene([...merged.values()], { ids: built.ids }),
+        boards.made.length > 0 && `New nested boards: ${boards.made.map((b) => `"${b.title}" [${b.id}]`).join(', ')}. canvas_open {board:"<id>"} draws inside one.`,
         await ctx.reveal(client, ref, snap.viewers),
       );
     },
