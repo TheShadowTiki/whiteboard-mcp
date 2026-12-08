@@ -10,6 +10,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { removeTempDir } from '../helpers/cleanup.js';
+import { gif, mp4, png } from '../helpers/media.js';
 import WebSocket from 'ws';
 
 const repo = fileURLToPath(new URL('../..', import.meta.url));
@@ -289,6 +290,63 @@ describe('MCP server over stdio (SDK client)', () => {
     const notImage = await call(client, 'canvas_image', { path: 'plots/small.png', id: 'c' });
     expect(notImage.result.isError).toBe(true);
     expect(notImage.text).toContain('not an image');
+  });
+
+  it('plays videos and animated GIFs from canvas_image, with an optional poster, still GIFs stay pictures', async () => {
+    mkdirSync(join(workspace, 'clips'), { recursive: true });
+    writeFileSync(join(workspace, 'clips', 'run.mp4'), mp4());
+    writeFileSync(join(workspace, 'clips', 'anim.gif'), gif({ delays: [10, 10] }));
+    writeFileSync(join(workspace, 'clips', 'still.gif'), gif({ delays: [0] }));
+    writeFileSync(join(workspace, 'clips', 'frame.png'), png(1050, 630));
+    const { port, token } = daemon();
+    const snap = async () => (await (await fetch(`http://127.0.0.1:${port}/api/canvases/${canvasId}`, { headers: { Authorization: `Bearer ${token}` } })).json()) as {
+      elements: Array<Record<string, any>>;
+      files: Record<string, { mimeType: string }>;
+    };
+
+    const placed = await call(client, 'canvas_image', { path: 'clips/run.mp4', id: 'clip', x: 0, y: 2000, width: 600 });
+    expect(placed.result.isError).toBeFalsy();
+    expect(placed.text).toContain('Created: video clip, clips/run.mp4 (mp4 1050×630, 4.1 s');
+    expect(placed.text).toContain('shown 600×360');
+    expect(placed.text).toContain('pass poster');
+    let board = await snap();
+    const clip = board.elements.find((e) => e.id === 'clip')!;
+    expect(clip).toMatchObject({ type: 'embeddable', x: 0, y: 2000, width: 600, height: 360, customData: { media: { file: 'clips/run.mp4', mimeType: 'video/mp4' } } });
+    const media = String(clip.link).slice('media:'.length);
+    const served = await fetch(`http://127.0.0.1:${port}/c/${canvasId}/${token}/media/${media}`, { headers: { Range: 'bytes=0-7' } });
+    expect(served.status).toBe(206);
+    expect(Buffer.from(await served.arrayBuffer()).equals(mp4().subarray(0, 8))).toBe(true);
+
+    const withPoster = await call(client, 'canvas_image', { path: 'clips/run.mp4', id: 'clip', poster: 'clips/frame.png' });
+    expect(withPoster.text).toContain('Updated: video clip');
+    expect(withPoster.text).not.toContain('pass poster');
+    board = await snap();
+    const poster = board.elements.find((e) => e.id === 'clip.poster')!;
+    expect(poster).toMatchObject({ type: 'image', locked: true, x: 0, y: 2000, width: 1050, height: 630 });
+    expect(board.files[poster.fileId].mimeType).toBe('image/png');
+
+    const read = await call(client, 'canvas_read');
+    expect(read.text).toContain('video "clip" clips/run.mp4 (mp4 1050×630, 4.1 s');
+
+    const anim = await call(client, 'canvas_image', { path: 'clips/anim.gif', id: 'anim', y: 2800 });
+    expect(anim.text).toContain('Created: video anim, clips/anim.gif (gif 40×30, 0.2 s');
+    const still = await call(client, 'canvas_image', { path: 'clips/still.gif', id: 'still', y: 2900 });
+    expect(still.text).toContain('Created: still (40×30px gif');
+
+    const outside = join(home, 'outside.mp4');
+    writeFileSync(outside, mp4());
+    const refused = await call(client, 'canvas_image', { path: outside });
+    expect(refused.result.isError).toBe(true);
+    expect(refused.text).toContain('outside the workspace');
+    const outsideGif = join(home, 'outside.gif');
+    writeFileSync(outsideGif, gif());
+    const shownStill = await call(client, 'canvas_image', { path: outsideGif, id: 'og', y: 3000 });
+    expect(shownStill.result.isError).toBeFalsy();
+    expect(shownStill.text).toContain('Shown still, not playing');
+
+    const del = await call(client, 'canvas_delete', { ids: ['clip', 'anim', 'still', 'og'] });
+    expect(del.result.isError).toBeFalsy();
+    expect((await snap()).elements.filter((e) => ['clip', 'clip.poster'].includes(e.id)).every((e) => e.isDeleted)).toBe(true);
   });
 
   it('returns the guide', async () => {

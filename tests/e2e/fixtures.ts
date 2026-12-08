@@ -88,6 +88,7 @@ export async function shared() {
   return (await import('../../dist/shared/elements.js')) as {
     buildElements(specs: unknown[], scene: unknown[]): { elements: Element[]; ids: string[] };
     deleteElements(ids: string[], scene: unknown[]): { elements: Element[]; ids: string[] };
+    buildVideo(spec: Record<string, unknown>, scene: unknown[]): { elements: Element[]; ids: string[]; warnings: string[] };
   };
 }
 

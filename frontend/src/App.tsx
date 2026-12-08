@@ -3,7 +3,7 @@ import type { ExcalidrawImperativeAPI, UIOptions } from '@excalidraw/excalidraw/
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { buildElements } from '../../src/shared/elements';
 import { drawDefaults } from '../../src/shared/preferences';
-import { parseBoardLink, type AgentTargets, type BoardPreference, type ThemeChoice } from '../../src/shared/protocol';
+import { parseBoardLink, parseMediaLink, type AgentTargets, type BoardPreference, type ThemeChoice } from '../../src/shared/protocol';
 import { readConfig, storage, type ThemePreference } from './config';
 import type { LinkStatus } from './connection';
 import { createFollower } from './follow';
@@ -11,6 +11,8 @@ import { Icon } from './Icon';
 import { startLive, type Live } from './live';
 import { boardPageUrl, trail, type TrailStep } from './boardNav';
 import { BoardCard } from './nested';
+import { MediaCard } from './media';
+import { posterFixes } from './posters';
 import { NEST_ICON, NestForm, type NestChoice } from './NestForm';
 import { leaveDeadProxy } from './proxy';
 import { SAVE_ICON, SaveForm } from './SaveForm';
@@ -226,6 +228,20 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey, true);
   }, [config, startNest]);
 
+  // Video posters follow their video when the human moves, resizes or deletes it (frontend/src/posters.ts).
+  useEffect(() => {
+    if (!api) return;
+    return api.onChange((elements) => {
+      const fixes = posterFixes(elements as never);
+      if (!fixes.length) return;
+      const byId = new Map<string, unknown>(fixes.map((el) => [(el as { id: string }).id, el]));
+      api.updateScene({
+        elements: api.getSceneElementsIncludingDeleted().map((el) => (byId.get(el.id) ?? el) as typeof el),
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+    });
+  }, [api]);
+
   const goUp = useCallback(() => {
     if (!up) return;
     trail.write(trail.read().filter((s) => s !== up && s.id !== up.id));
@@ -276,14 +292,18 @@ export function App() {
         name={config.canvasId || 'canvas'}
         UIOptions={UI_OPTIONS}
         aiEnabled={false}
-        validateEmbeddable={(link) => (parseBoardLink(link) ? true : undefined)}
+        validateEmbeddable={(link) => (parseBoardLink(link) || parseMediaLink(link) ? true : undefined)}
         renderEmbeddable={(el, appState) => {
+          const active = appState.activeEmbeddable?.element.id === el.id && appState.activeEmbeddable.state === 'active';
+          const media = parseMediaLink(el.link);
+          if (media) return <MediaCard id={media} active={active} title={(el.customData as { media?: { file?: string } } | undefined)?.media?.file} />;
           const id = parseBoardLink(el.link);
           if (!id) return null;
-          const active = appState.activeEmbeddable?.element.id === el.id && appState.activeEmbeddable.state === 'active';
           return <BoardCard id={id} theme={theme} active={active} onOpen={() => openBoard(id)} />;
         }}
         onLinkOpen={(el, event) => {
+          // A video's link isn't a page; the video itself is the content.
+          if (parseMediaLink(el.link)) return event.preventDefault();
           const id = parseBoardLink(el.link);
           if (!id) return;
           event.preventDefault();

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { appendFileSync, chmodSync, closeSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, createReadStream, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -12,7 +12,9 @@ import {
   API,
   CANVAS_ID_PATTERN,
   VIEWER_META,
+  VIEWER_MEDIA,
   VIEWER_PEEK,
+  MEDIA_ID_PATTERN,
   parseViewerPath,
   type Actor,
   type BoardPeek,
@@ -34,6 +36,7 @@ import { HandoffInputError, parseBoards, parseHandoff } from '../shared/handoff.
 import { resolvePreferences } from '../shared/preferences.js';
 import { PreferenceStore } from './preferences.js';
 import { uniqueBoardId } from '../shared/ids.js';
+import { MediaStore, parseRange } from './media.js';
 import { loadPrefs, parsePrefs, savePrefs } from './prefs.js';
 import { SavedStore } from './saved.js';
 import { MAX_SEARCH_LIMIT } from './search.js';
@@ -326,6 +329,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const saved = new SavedStore({ dir: join(opts.dir ?? stateDir(), 'saved') });
   const prefsFile = statePath('prefs.json', opts.dir ?? stateDir());
   const preferences = new PreferenceStore(join(opts.dir ?? stateDir(), 'preferences.json'));
+  const media = new MediaStore(statePath('media.json', opts.dir ?? stateDir()));
   let prefs = loadPrefs(prefsFile);
 
   const viewersByCanvas = new Map<string, Set<Viewer>>();
@@ -818,6 +822,56 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     sendJson(res, 200, peek);
   }
 
+  /** A registered video or GIF, streamed with Range support so the player can seek; never anything unregistered. */
+  function serveMedia(req: IncomingMessage, res: ServerResponse, token: string, id: string): void {
+    if (!tokenMatches(token)) return sendJson(res, 401, { error: 'unauthorized' });
+    if (!MEDIA_ID_PATTERN.test(id)) throw new HttpError(400, 'invalid media id');
+    const file = media.open(id);
+    if (!file) return sendJson(res, 404, { error: 'media_not_found' });
+    let fdOwned = true;
+    try {
+      const etag = `"${file.size.toString(36)}-${Math.floor(file.mtimeMs).toString(36)}"`;
+      const headers: Record<string, string | number> = {
+        'Content-Type': file.entry.mimeType,
+        'Accept-Ranges': 'bytes',
+        ETag: etag,
+        'Last-Modified': new Date(file.mtimeMs).toUTCString(),
+        // Revalidate every time: re-rendering the file at the same path must show the new one.
+        'Cache-Control': 'no-cache',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+      };
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, headers);
+        return void res.end();
+      }
+      // If-Range with another validator: the file changed since the client's partial copy, so send all of it.
+      const ifRange = req.headers['if-range'];
+      const range = ifRange && ifRange !== etag ? 'whole' : parseRange(req.headers.range, file.size);
+      if (range === 'unsatisfiable') {
+        res.writeHead(416, { ...headers, 'Content-Range': `bytes */${file.size}`, 'Content-Length': 0 });
+        return void res.end();
+      }
+      const [start, end] = range === 'whole' ? [0, file.size - 1] : [range.start, range.end];
+      const length = Math.max(0, end - start + 1);
+      res.writeHead(range === 'whole' ? 200 : 206, { ...headers, 'Content-Length': length, ...(range === 'whole' ? {} : { 'Content-Range': `bytes ${start}-${end}/${file.size}` }) });
+      if (req.method === 'HEAD' || length === 0) return void res.end();
+      const stream = createReadStream('', { fd: file.fd, start, end, autoClose: true });
+      fdOwned = false;
+      // A seeking player drops requests mid-file all the time: stop reading (and close the file) when it does.
+      const stop = () => stream.destroy();
+      res.once('close', stop);
+      stream.once('close', () => res.off('close', stop));
+      stream.once('error', (err) => {
+        log(`media ${id} read failed: ${err.message}`);
+        res.destroy();
+      });
+      stream.pipe(res);
+    } finally {
+      if (fdOwned) closeSync(file.fd);
+    }
+  }
+
   async function serveStatic(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     if (req.method !== 'GET' && req.method !== 'HEAD') return sendText(res, 405, 'method not allowed');
     // An in-app preview given only host and port lands here; the page tells the agent looking at it what to open.
@@ -827,6 +881,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     const viewer = parseViewerPath(url.pathname);
     if (viewer && !CANVAS_ID_PATTERN.test(viewer.canvasId)) return sendText(res, 404, 'not found');
     if (viewer?.rest.startsWith(VIEWER_PEEK)) return peekBoard(res, url, viewer.token, viewer.rest.slice(VIEWER_PEEK.length));
+    if (viewer?.rest.startsWith(VIEWER_MEDIA)) return serveMedia(req, res, viewer.token, viewer.rest.slice(VIEWER_MEDIA.length));
     const path = viewer ? `/${viewer.rest}` : url.pathname;
     const isViewer = viewer?.rest === '';
     let file: string;
@@ -882,6 +937,11 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       if (url.pathname === '/api/saved' || url.pathname.startsWith('/api/saved/')) return handleSaved(req, res, url);
       if (url.pathname === '/api/search') return sendJson(res, 200, store.search(...searchParams(req, url)));
       if (url.pathname === API.preferences || url.pathname.startsWith(`${API.preferences}/`)) return handlePreferences(req, res, url);
+      if (url.pathname === API.media) {
+        if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed');
+        const body = await readJson(req);
+        return sendJson(res, 200, media.register(body.path, body.workspace));
+      }
       if (url.pathname !== '/api/canvases' && !url.pathname.startsWith('/api/canvases/')) throw new HttpError(404, 'not_found');
       return handleApi(req, res, url);
     }

@@ -54,11 +54,12 @@ describe('tool schemas', () => {
     for (const [schema, re] of bad) expect(portabilityProblems(schema, 's').join('\n')).toMatch(re);
   });
 
-  // Fork: 9 KB (upstream 7 KB): 7.5 KB made room for canvas_image (the list was at 7,098 bytes), 8 KB for
-  // region on canvas_read/canvas_screenshot (7,673), 9 KB for canvas_preferences and verticalAlign (8,119).
-  it('keep tools/list under 9 KB', () => {
+  // Fork: 9.25 KB (upstream 7 KB): 7.5 KB made room for canvas_image (the list was at 7,098 bytes), 8 KB for
+  // region on canvas_read/canvas_screenshot (7,673), 9 KB for canvas_preferences and verticalAlign (8,119),
+  // 9.25 KB for videos on canvas_image and its poster (9,191; a separate canvas_video tool would have cost ~700).
+  it('keep tools/list under 9.25 KB', () => {
     const size = Buffer.byteLength(JSON.stringify({ tools: toolList() }));
-    expect(size).toBeLessThan(9 * 1024);
+    expect(size).toBeLessThan(9.25 * 1024);
   });
 
   it('describe every tool and every top-level property', () => {

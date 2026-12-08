@@ -15,6 +15,8 @@ import {
   type CanvasSummary,
   type ChangesResponse,
   type ExElement,
+  type MediaEntry,
+  type MediaRegistration,
   type NewPreference,
   type Preference,
   type SavedSummary,
@@ -251,6 +253,11 @@ export class CanvasClient {
   /** Live boards of every folder matching the query, this workspace's first. */
   searchBoards(query = '', workspace = '', limit?: number): Promise<CanvasSearchHit[]> {
     return this.call('GET', API.search(query, workspace, limit));
+  }
+
+  /** Lets boards play a video or GIF file inside `workspace`; the daemon checks it and answers with its media id. */
+  registerMedia(path: string, workspace: string): Promise<MediaEntry> {
+    return this.call('POST', API.media, { path, workspace } satisfies MediaRegistration);
   }
 
   /** Replaces the canvas's scene with a copy of a saved board. */

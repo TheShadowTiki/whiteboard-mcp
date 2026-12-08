@@ -1,4 +1,4 @@
-import { boardLink, parseBoardLink, type ExElement } from './protocol.js';
+import { boardLink, mediaLink, parseBoardLink, parseMediaLink, type ElementMedia, type ExElement } from './protocol.js';
 
 export type ShapeType = 'rectangle' | 'ellipse' | 'diamond' | 'text' | 'arrow' | 'line' | 'frame' | 'freedraw' | 'board';
 
@@ -101,6 +101,8 @@ export interface ElementProps {
   simulatePressure: boolean;
   name: string | null;
   fileId: string | null;
+  /** Ours: `media` on a video (ElementMedia), `posterOf` on its poster image. Excalidraw keeps it as is. */
+  customData: { media?: ElementMedia; posterOf?: string; [key: string]: unknown };
 }
 
 export type Elem = ExElement & Partial<ElementProps>;
@@ -645,9 +647,10 @@ class Session {
     const el = this.edit(id);
     Object.assign(el, this.style(spec, id));
     if (spec.board !== undefined) {
-      const child = el.type === 'embeddable' ? parseBoardLink(boardLink(spec.board)) : undefined;
+      const isBoard = el.type === 'embeddable' && !isVideo(el);
+      const child = isBoard ? parseBoardLink(boardLink(spec.board)) : undefined;
       if (child) el.link = boardLink(child);
-      else this.warn(`${id}: ${el.type === 'embeddable' ? `invalid board id ${JSON.stringify(spec.board)}` : 'only board elements take "board"'}; ignored`);
+      else this.warn(`${id}: ${isBoard ? `invalid board id ${JSON.stringify(spec.board)}` : 'only board elements take "board"'}; ignored`);
     }
     const x = this.num(spec.x, 'x', id);
     const y = this.num(spec.y, 'y', id);
@@ -727,6 +730,60 @@ class Session {
       this.placeLabel(id);
     }
     if ([el.x, el.y, el.width, el.height].join() !== before) this.moved.add(id);
+    this.fitPoster(id);
+    return true;
+  }
+
+  /** A video's poster covers it exactly, so it follows the video when the video moves or resizes. */
+  fitPoster(id: string): void {
+    const video = this.live(id);
+    const poster = this.live(posterId(id));
+    if (!video || !poster || !isVideo(video)) return;
+    if ([poster.x, poster.y, poster.width, poster.height].join() === [video.x, video.y, video.width, video.height].join()) return;
+    Object.assign(this.edit(poster.id), { x: video.x, y: video.y, width: video.width, height: video.height, frameId: video.frameId ?? null });
+  }
+
+  /**
+   * Creates video `id` (an embeddable playing `media:<id>`), or points an existing one at another file (and moves
+   * or resizes it). A poster image goes on top of it, locked so clicks reach the video: the live board shows the
+   * video above every drawn element, while exports and screenshots, which can't play it, show the poster.
+   */
+  video(id: string, spec: VideoSpec): boolean {
+    const cur = this.live(id);
+    if (cur && !isVideo(cur)) {
+      this.warn(`${id}: is a ${cur.type === 'embeddable' ? 'nested board' : cur.type}, not a video; pick another id or delete it first`);
+      return false;
+    }
+    const x = this.num(spec.x, 'x', id);
+    const y = this.num(spec.y, 'y', id);
+    let el: Elem;
+    if (cur) {
+      el = this.edit(id);
+      const before = [el.x, el.y, el.width, el.height].join();
+      Object.assign(el, { link: mediaLink(spec.media), customData: { ...(el.customData ?? {}), media: spec.info }, width: spec.width, height: spec.height });
+      if (x !== undefined) el.x = x;
+      if (y !== undefined) el.y = y;
+      if ([el.x, el.y, el.width, el.height].join() !== before) this.moved.add(id);
+    } else {
+      el = this.put(this.base(id, 'embeddable', {
+        x: x ?? 0, y: y ?? 0, width: spec.width, height: spec.height,
+        strokeColor: 'transparent', roughness: 0, link: mediaLink(spec.media), customData: { media: spec.info },
+      }));
+    }
+    this.setFrame(el, spec.frame);
+    if (spec.poster) {
+      const pid = posterId(id);
+      const old = this.live(pid);
+      if (old && old.type !== 'image') this.warn(`${pid}: is a ${old.type}, not a poster; poster skipped`);
+      else if (old) Object.assign(this.edit(pid), { fileId: spec.poster, status: 'saved', crop: null, locked: true });
+      else {
+        this.put(this.base(pid, 'image', {
+          x: el.x, y: el.y, width: el.width, height: el.height, strokeColor: 'transparent', roughness: 0,
+          fileId: spec.poster, status: 'saved', scale: [1, 1], crop: null, locked: true, customData: { posterOf: id },
+        }));
+      }
+    }
+    this.fitPoster(id);
     return true;
   }
 
@@ -760,6 +817,7 @@ class Session {
   remove(id: string): void {
     const el = this.edit(id);
     el.isDeleted = true;
+    if (isVideo(el) && this.live(posterId(id))?.customData?.posterOf === id) this.remove(posterId(id));
     for (const b of el.boundElements ?? []) if (b.type === 'text' && this.live(b.id)?.containerId === id) this.edit(b.id).isDeleted = true;
     this.removeBound(el.containerId, id);
     this.removeBound(el.startBinding?.elementId, id);
@@ -850,6 +908,42 @@ export interface ImageSpec {
   /** Id of the board file (BinaryFile) holding the picture. */
   fileId: string;
   frame?: string;
+}
+
+export interface VideoSpec {
+  id?: string;
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  /** Registered media id (src/canvas/media.ts) the element plays. */
+  media: string;
+  /** What the element says about its file (shown by canvas_read). */
+  info: ElementMedia;
+  /** Id of the board file (BinaryFile) holding the poster picture, if any. */
+  poster?: string;
+  frame?: string;
+}
+
+/** The id of video `id`'s poster image. */
+export const posterId = (id: string): string => `${id}.poster`;
+const isVideo = (el: { type: string; link?: unknown }): boolean => el.type === 'embeddable' && !!parseMediaLink(el.link);
+
+/** One video element (and its poster), new or updated in place; the poster's file travels separately. */
+export function buildVideo(spec: VideoSpec, scene: ExElement[], opts: BuildOptions = {}): BuildResult {
+  const s = new Session(scene, opts);
+  if (spec.id !== undefined && (!ID_PATTERN.test(spec.id) || spec.id.length > 57)) {
+    s.warn(`invalid id ${JSON.stringify(spec.id)} (use 1-57 of A-Z a-z 0-9 _ . : -)`);
+    return s.finish([]);
+  }
+  if (!parseMediaLink(mediaLink(spec.media))) {
+    s.warn(`invalid media id ${JSON.stringify(spec.media)}`);
+    return s.finish([]);
+  }
+  const id = spec.id ?? s.newId('video');
+  const ok = s.video(id, spec);
+  s.settle();
+  return s.finish(ok ? [id] : []);
 }
 
 /** One image element, new or updated in place; its file travels separately (client.apply's files). */

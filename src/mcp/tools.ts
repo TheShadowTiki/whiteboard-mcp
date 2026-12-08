@@ -1,14 +1,16 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { CanvasClient, CanvasError } from '../canvas/client.js';
 import { describeChanges, describeScene } from '../shared/describe.js';
-import { ELEMENT_SPEC_FIELDS, buildElements, buildImage, deleteElements, type ElementSpec } from '../shared/elements.js';
+import { ELEMENT_SPEC_FIELDS, buildElements, buildImage, buildVideo, deleteElements, posterId, type ElementSpec } from '../shared/elements.js';
 import { HandoffInputError, idsInRegion, parseRegion, resolveIds } from '../shared/handoff.js';
 import { PREFERENCE_SETTING_NAMES, describePreferences, drawDefaults, preferencesKey } from '../shared/preferences.js';
 import { fitSize, imageInfo } from '../shared/image.js';
-import { parseBoardLink, type BoardPreference, type CanvasSummary, type ChangesResponse, type ExElement, type MermaidResult, type Region, type SavedSummary, type ScreenshotResult } from '../shared/protocol.js';
+import { SNIFF_BYTES, bufferReader, mediaDetails, sniffMedia } from '../shared/media.js';
+import { mediaText } from '../shared/describe.js';
+import { parseBoardLink, type BoardPreference, type ElementMedia, type CanvasSummary, type ChangesResponse, type ExElement, type MermaidResult, type Region, type SavedSummary, type ScreenshotResult } from '../shared/protocol.js';
 import { editorWindow, type EditorWindow } from './editor.js';
 import { closestBoards, findBoard, whereFrom } from './find.js';
 import { GUIDE } from './guide.js';
@@ -259,6 +261,72 @@ export function readImage(path: string): { buf: Buffer; info: NonNullable<Return
   const info = imageInfo(buf);
   if (!info) throw new ToolError(`${path} is not a PNG, JPEG, GIF, WebP or SVG image.`);
   return { buf, info };
+}
+
+/**
+ * Whether canvas_image should play this file rather than show a still: MP4 and WebM always, a GIF when it has
+ * several frames (Excalidraw draws images once, so an animated GIF never moves as a picture) or is too big to embed.
+ */
+export function playable(path: string): boolean {
+  let head: Buffer;
+  let size: number;
+  try {
+    const st = statSync(path);
+    if (!st.isFile()) return false;
+    size = st.size;
+    const fd = openSync(path, 'r');
+    try {
+      head = Buffer.alloc(SNIFF_BYTES);
+      head = head.subarray(0, readSync(fd, head, 0, SNIFF_BYTES, 0));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+  const format = sniffMedia(head);
+  if (format?.ext !== 'gif') return !!format;
+  return size > MAX_IMAGE_BYTES || (mediaDetails(bufferReader(readFileSync(path)))?.frames ?? 1) > 1;
+}
+
+const DEFAULT_VIDEO = { width: 640, height: 360 };
+
+/** canvas_image for a video or animated GIF: the daemon registers the file, the board gets a video element. */
+async function placeVideo(args: Args, ctx: ChatContext, path: string): Promise<string> {
+  const { client, ref } = await ctx.canvas();
+  let entry;
+  try {
+    entry = await client.registerMedia(path, ctx.session.workspace);
+  } catch (err) {
+    if (err instanceof CanvasError && err.status === 400) throw new ToolError(`${err.message}.`);
+    throw err;
+  }
+  const poster = typeof args.poster === 'string' && args.poster ? readImage(resolve(ctx.session.workspace, args.poster)) : undefined;
+  const posterFile = poster && { id: createHash('sha1').update(poster.buf).digest('hex'), mimeType: poster.info.mimeType, dataURL: `data:${poster.info.mimeType};base64,${poster.buf.toString('base64')}`, created: Date.now() };
+  const own = entry.width && entry.height ? { mimeType: entry.mimeType, width: entry.width, height: entry.height } : { mimeType: entry.mimeType, ...DEFAULT_VIDEO };
+  const size = fitSize(own, positive(args.width), undefined, MAX_IMAGE_WIDTH);
+  const info: ElementMedia = { file: relative(realpathSync(ctx.session.workspace), entry.path) || entry.path, mimeType: entry.mimeType, bytes: entry.bytes };
+  if (entry.width && entry.height) Object.assign(info, { width: entry.width, height: entry.height });
+  if (entry.durationMs) info.durationMs = entry.durationMs;
+  const snap = await client.snapshot(ref.id);
+  const built = buildVideo(
+    { id: args.id as string | undefined, x: args.x as number | undefined, y: args.y as number | undefined, ...size, media: entry.id, info, ...(posterFile ? { poster: posterFile.id } : {}) },
+    snap.elements,
+  );
+  if (!built.ids.length) throw new ToolError(built.warnings.join('\n') || 'Nothing was placed.');
+  const res = await client.apply(ref.id, built.elements, { actor: 'agent', ...(posterFile && !snap.files[posterFile.id] ? { files: [posterFile] } : {}) });
+  const id = built.ids[0]!;
+  const merged = new Map(snap.elements.map((el) => [el.id, el]));
+  for (const el of built.elements) merged.set(el.id, el);
+  const verb = snap.elements.some((el) => el.id === id && !el.isDeleted) ? 'Updated' : 'Created';
+  const hasPoster = !!merged.get(posterId(id)) && !merged.get(posterId(id))!.isDeleted;
+  return text(
+    res.stale.length > 0 ? `Not applied (the human edited ${id} at the same moment, retry).` : `${verb}: video ${id}, ${mediaText(info)}, shown ${size.width}×${size.height}. It plays in the board (looped, muted); a click gives the human pause and seek.`,
+    !hasPoster && 'Exports and screenshots show a placeholder for it; pass poster (a picture of a frame) to show that instead.',
+    built.warnings.length > 0 && `Warnings:\n${built.warnings.map((w) => `- ${w}`).join('\n')}`,
+    describeScene([...merged.values()], { ids: [id] }),
+    await ctx.reveal(client, ref, snap.viewers),
+  );
 }
 
 function text(...lines: Array<string | undefined | false>): string {
@@ -618,7 +686,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: 'canvas_image',
-    description: 'Put a picture file (PNG, JPEG, GIF, WebP, SVG) on the board. Same id swaps it; move, resize or frame it with canvas_draw.',
+    description: 'Put a picture (PNG, JPEG, GIF, WebP, SVG) or video (MP4, WebM; animated GIFs play too) on the board. Same id swaps it; move, resize or frame it with canvas_draw.',
     inputSchema: obj(
       {
         path: str('Image file (relative to the workspace)'),
@@ -626,12 +694,23 @@ export const TOOLS: Tool[] = [
         x: num('Left edge in px'),
         y: num('Top edge in px'),
         width: num(`Width in px; height keeps the aspect (default: own size, max ${MAX_IMAGE_WIDTH})`),
+        poster: str('Video: picture shown in exports and screenshots'),
       },
       ['path'],
     ),
     async run(args, ctx) {
       await ctx.session.ready();
       const path = resolve(ctx.session.workspace, args.path as string);
+      let still: string | undefined;
+      if (playable(path)) {
+        try {
+          return await placeVideo(args, ctx, path);
+        } catch (err) {
+          // An animated GIF the board can't play (outside the workspace) still shows, as a picture.
+          if (!(err instanceof ToolError) || !/\.gif$/i.test(path) || statSync(path).size > MAX_IMAGE_BYTES) throw err;
+          still = `Shown still, not playing: ${err.message}`;
+        }
+      }
       const { buf, info } = readImage(path);
       const fileId = createHash('sha1').update(buf).digest('hex');
       const { client, ref } = await ctx.canvas();
@@ -650,6 +729,7 @@ export const TOOLS: Tool[] = [
       const verb = snap.elements.some((el) => el.id === id && !el.isDeleted) ? 'Updated' : 'Created';
       return text(
         res.stale.length > 0 ? `Not applied (the human edited ${id} at the same moment, retry).` : `${verb}: ${id} (${info.width}×${info.height}px ${info.mimeType.slice(6)} from ${path}, shown ${size.width}×${size.height}).`,
+        still,
         built.warnings.length > 0 && `Warnings:\n${built.warnings.map((w) => `- ${w}`).join('\n')}`,
         describeScene([...merged.values()], { ids: [id] }),
         await ctx.reveal(client, ref, snap.viewers),
