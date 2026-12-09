@@ -19,8 +19,15 @@ import { SAVE_ICON, SaveForm } from './SaveForm';
 import { SendToAgent } from './SendToAgent';
 import { sessionNames } from './sessions';
 import { StatusPill } from './StatusPill';
+import type { BoardThread, ThreadPost } from '../../src/shared/threads';
+import { ThreadMarkers } from './ThreadMarkers';
+import { ThreadsPanel } from './ThreadsPanel';
+import { anchorArea, applyThread, threadKey, unreadCount } from './threads';
 
 const FOLLOW_KEY = 'whiteboard-mcp:follow';
+/** A thread to open once the board it is on has loaded (set when the panel opens a nested board's thread). */
+const OPEN_THREAD_KEY = 'whiteboard-mcp:open-thread';
+
 const SAVE_SHORTCUT = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘S' : 'Ctrl+S';
 const SAVED_TOAST_MS = 4000;
 /** How far (px) a middle press may move and still be a click, not a pan. */
@@ -75,6 +82,9 @@ export function App() {
   namesRef.current = useMemo(() => sessionNames(targets.sessions), [targets]);
   const appliedTools = useRef('');
   const [saving, setSaving] = useState(false);
+  const [threads, setThreads] = useState<BoardThread[]>([]);
+  const [threadsOpen, setThreadsOpen] = useState(false);
+  const [selectedThread, setSelectedThread] = useState<string | undefined>();
   const closeSave = useCallback(() => setSaving(false), []);
   const live = useRef<Live | null>(null);
   const themeRef = useRef(theme);
@@ -112,6 +122,24 @@ export function App() {
       },
       dark: () => themeRef.current === 'dark',
       fellBack: () => void leaveDeadProxy(config.directPage),
+      threads: (list) => {
+        setThreads(list);
+        // Opened from a parent board's panel: show that thread here.
+        const wanted = sessionStorage.getItem(OPEN_THREAD_KEY);
+        if (wanted && list.some((t) => threadKey(t) === wanted)) {
+          sessionStorage.removeItem(OPEN_THREAD_KEY);
+          setSelectedThread(wanted);
+          setThreadsOpen(true);
+        }
+      },
+      thread: (change) => setThreads((list) => applyThread(list, change)),
+      threadDelivery: (_board, id, result, agent) => {
+        const to = agent ? (namesRef.current.get(agent.key) ?? agent.name) : undefined;
+        api.setToast({
+          message: result === 'agent' ? `Thread ${id.slice(1)} sent to ${to ?? 'the agent'}` : `No agent session took thread ${id.slice(1)} yet; it waits in the thread until one reads it`,
+          duration: 4000,
+        });
+      },
     });
     live.current = session;
     return () => {
@@ -283,6 +311,52 @@ export function App() {
     });
   }, [api]);
 
+  // Comment threads: opening one from the right-click menu, answering in the panel, and finding its spot.
+  const openThread = useCallback(async (h: { ids: string[]; point?: { x: number; y: number }; region?: { x: number; y: number; width: number; height: number }; text: string }) => {
+    if (!live.current) throw new Error('offline');
+    const t = await live.current.openThread(h);
+    setThreads((list) => applyThread(list, { thread: t }));
+    setSelectedThread(threadKey(t));
+    setThreadsOpen(true);
+  }, []);
+  const postThread = useCallback(async (t: BoardThread, change: ThreadPost) => {
+    if (!live.current) throw new Error('offline');
+    const next = await live.current.postThread(t.board, t.id, change);
+    setThreads((list) => applyThread(list, { thread: next }));
+  }, []);
+  const removeThread = useCallback((t: BoardThread) => {
+    if (!live.current?.removeThread(t.board, t.id)) return void api?.setToast({ message: 'Offline: not deleted', closable: true });
+    setThreads((list) => applyThread(list, { removed: t }));
+  }, [api]);
+  const showThread = useCallback(
+    (t: BoardThread) => {
+      if (!api) return;
+      if (t.board !== config.canvasId) {
+        sessionStorage.setItem(OPEN_THREAD_KEY, threadKey(t));
+        return openBoard(t.board);
+      }
+      const byId = new Map(api.getSceneElements().map((el) => [el.id, el as never]));
+      const area = anchorArea(t, byId);
+      if (!area) return;
+      const st = api.getAppState();
+      const zoom = Math.min(1, st.zoom.value);
+      api.updateScene({ appState: { zoom: { value: zoom as never }, scrollX: st.width / 2 / zoom - (area.x + area.width / 2), scrollY: st.height / 2 / zoom - (area.y + area.height / 2) } as never });
+    },
+    [api, config, openBoard],
+  );
+  const pickThread = useCallback(
+    (key: string | undefined) => {
+      setSelectedThread(key);
+      const t = key ? threads.find((x) => threadKey(x) === key) : undefined;
+      if (t && t.board === config.canvasId) showThread(t);
+    },
+    [threads, config, showThread],
+  );
+  const ownThreads = useMemo(() => threads.filter((t) => t.board === config.canvasId && (t.status !== 'resolved' || threadKey(t) === selectedThread)), [threads, config, selectedThread]);
+  const closeThreads = useCallback(() => setThreadsOpen(false), []);
+  const unreadThreads = unreadCount(threads);
+  const activeThreads = threads.filter((t) => t.status !== 'resolved').length;
+
   const goUp = useCallback(() => {
     if (!up) return;
     trail.write(trail.read().filter((s) => s !== up && s.id !== up.id));
@@ -312,6 +386,7 @@ export function App() {
       }}
       onAddPreference={(p) => live.current?.addPreference(p) ?? Promise.reject(new Error('offline'))}
       targets={targets}
+      threads={{ active: activeThreads, unread: unreadThreads, open: threadsOpen, onToggle: () => setThreadsOpen((o) => !o) }}
       onPickAgent={(key) => {
         if (!live.current?.setTarget(key)) return false;
         // Show it now; the daemon's answer confirms it (or shows auto, if that session just left).
@@ -387,7 +462,23 @@ export function App() {
           {nesting !== undefined && <NestForm here={config.canvasId} initialTitle={nesting} loadBoards={loadBoards} onNest={nest} onClose={closeNest} />}
         </Chrome>
       </Excalidraw>
-      {api && config.canvasId && <SendToAgent api={api} send={(h) => live.current?.handoff(h) ?? Promise.reject(new Error('offline'))} nameOf={(key) => namesRef.current.get(key)} />}
+      {api && config.canvasId && <ThreadMarkers api={api} threads={ownThreads} selected={threadsOpen ? selectedThread : undefined} onOpen={(key) => {
+        setThreadsOpen(true);
+        setSelectedThread(key);
+      }} />}
+      {api && config.canvasId && threadsOpen && (
+        <ThreadsPanel
+          threads={threads}
+          here={config.canvasId}
+          selected={selectedThread}
+          onSelect={pickThread}
+          onClose={closeThreads}
+          post={postThread}
+          remove={removeThread}
+          show={showThread}
+        />
+      )}
+      {api && config.canvasId && <SendToAgent api={api} send={(h) => live.current?.handoff(h) ?? Promise.reject(new Error('offline'))} nameOf={(key) => namesRef.current.get(key)} comment={openThread} />}
     </div>
   );
 }

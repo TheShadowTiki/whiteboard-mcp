@@ -1340,3 +1340,155 @@ describe('board preferences', () => {
     expect((await apiJson(d2, '/api/canvases/pr/preferences')).body[0]).toMatchObject({ id: 'keep-me', active: false, override: false });
   });
 });
+
+describe('comment threads', () => {
+  const card = (id: string, board: string) => el(id, { type: 'embeddable', link: `board:${board}`, width: 300, height: 200 });
+
+  async function agentOn(d: Daemon, boards: string[]) {
+    const ws = new WebSocket(`ws://127.0.0.1:${d.port}/ws/agent?token=${d.token}`);
+    sockets.push(ws);
+    await new Promise((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+    const got: Array<Record<string, unknown>> = [];
+    ws.on('message', (m) => got.push(JSON.parse(String(m))));
+    ws.send(JSON.stringify({ t: 'hello', boards, pid: 4242 }));
+    await until(() => d.stats().agents > 0);
+    await sleep(30);
+    return { got, deliver: (reqId: unknown, ok = true) => ws.send(JSON.stringify({ t: 'delivered', reqId, ok })) };
+  }
+
+  it('require the token on every thread route', async () => {
+    const d = await start();
+    await apiJson(d, '/api/canvases/th', { method: 'PUT', body: {} });
+    await apiJson(d, '/api/canvases/th/threads', { body: { text: 'q' } });
+    for (const [method, path] of [
+      ['GET', '/api/canvases/th/threads'],
+      ['GET', '/api/canvases/th/threads?tree=1'],
+      ['POST', '/api/canvases/th/threads'],
+      ['GET', '/api/canvases/th/threads/t1'],
+      ['POST', '/api/canvases/th/threads/t1'],
+      ['DELETE', '/api/canvases/th/threads/t1'],
+    ] as const) {
+      expect((await api(d, path, { method, token: null, ...(method === 'POST' ? { body: { text: 'x' } } : {}) })).status, `${method} ${path}`).toBe(401);
+    }
+    expect((await apiJson(d, '/api/canvases/th/threads')).body).toHaveLength(1);
+  });
+
+  it('open, read, answer and delete over REST, with errors for bad ids and boards', async () => {
+    const d = await start();
+    await apiJson(d, '/api/canvases/th', { method: 'PUT', body: { title: 'Step 3' } });
+    const opened = await apiJson(d, '/api/canvases/th/threads', { body: { text: 'P6: why skirt the basin edge?', tags: ['P6'], ids: ['fig'] } });
+    expect(opened.body).toMatchObject({ id: 't1', board: 'th', boardTitle: 'Step 3', status: 'working', tags: ['P6'], messages: [{ author: 'agent' }] });
+    const human = await apiJson(d, '/api/canvases/th/threads/t1', { body: { text: 'and is that bad?', actor: 'human' } });
+    expect(human.body).toMatchObject({ status: 'open', seen: { human: 2, agent: 1 } });
+    expect((await apiJson(d, '/api/canvases/th/threads/t1', { body: { text: 'No: …' } })).body).toMatchObject({ status: 'answered', seen: { agent: 3 } });
+    expect((await apiJson(d, '/api/canvases/th/threads/t1')).body.messages).toHaveLength(3);
+
+    expect((await apiJson(d, '/api/canvases/th/threads/t1', { body: {} })).status).toBe(400);
+    expect((await apiJson(d, '/api/canvases/th/threads/nope')).status).toBe(400);
+    expect((await apiJson(d, '/api/canvases/th/threads/t9')).status).toBe(404);
+    expect((await apiJson(d, '/api/canvases/none/threads')).status).toBe(404);
+    expect((await apiJson(d, '/api/canvases/th/threads', { body: { text: '' } })).status).toBe(400);
+    expect((await apiJson(d, '/api/canvases/th/threads', { method: 'PUT', body: {} })).status).toBe(405);
+
+    expect((await apiJson(d, '/api/canvases/th/threads/t1', { method: 'DELETE' })).body).toEqual({ ok: true });
+    expect((await apiJson(d, '/api/canvases/th/threads')).body).toEqual([]);
+  });
+
+  it('a viewer opens a thread; viewers of the board and of its parent see it; the tree lists nested threads', async () => {
+    const d = await start();
+    await apiJson(d, '/api/canvases/parent/elements', { body: { elements: [card('c', 'child')] } });
+    await apiJson(d, '/api/canvases/child', { method: 'PUT', body: { title: 'Child' } });
+    await apiJson(d, '/api/canvases/child/threads', { body: { text: 'older question', actor: 'human' } });
+
+    const parent = await viewer(d, 'parent');
+    expect((await parent.take('threads')).threads.map((t) => [t.board, t.id])).toEqual([['child', 't1']]);
+    const child = await viewer(d, 'child');
+    const other = await viewer(d, 'elsewhere');
+
+    child.send({ t: 'threadOpen', reqId: 'r1', text: 'how big is a batch?', ids: ['a1'], point: { x: 5, y: 6 } });
+    const sent = await child.take('threadSent');
+    expect(sent).toMatchObject({ reqId: 'r1', ok: true, thread: { id: 't2', board: 'child', status: 'open', anchor: { ids: ['a1'], point: { x: 5, y: 6 } } } });
+    expect((await parent.take('thread')).thread).toMatchObject({ id: 't2', board: 'child' });
+    expect(await child.take('threadDelivery')).toEqual({ t: 'threadDelivery', board: 'child', id: 't2', result: 'waiting' });
+
+    // The parent's viewer writes in the child's thread from its panel.
+    parent.send({ t: 'threadPost', reqId: 'r2', board: 'child', id: 't2', status: 'resolved' });
+    expect(await parent.take('threadSent')).toMatchObject({ ok: true, thread: { status: 'resolved' } });
+    expect((await child.take('thread', (m) => m.thread.status === 'resolved')).thread.id).toBe('t2');
+
+    child.send({ t: 'threadOpen', reqId: 'bad', text: '   ' });
+    expect(await child.take('threadSent', (m) => m.reqId === 'bad')).toMatchObject({ ok: false, error: expect.stringMatching(/non-empty/) });
+    child.send({ t: 'threadPost', reqId: 'bad2', id: 't77', text: 'x' });
+    expect(await child.take('threadSent', (m) => m.reqId === 'bad2')).toMatchObject({ ok: false, error: expect.stringMatching(/no thread/) });
+
+    child.send({ t: 'threadRemove', id: 't1' });
+    expect(await parent.take('threadRemoved')).toEqual({ t: 'threadRemoved', board: 'child', id: 't1' });
+    await expect(other.take('thread', () => true, 200)).rejects.toThrow();
+    expect((await apiJson(d, '/api/canvases/parent/threads?tree=1')).body.map((t: { id: string }) => t.id)).toEqual(['t2']);
+  });
+
+  it('delivers what the human writes to the agent on the board, and its replies back to the viewer', async () => {
+    const d = await start();
+    await apiJson(d, '/api/canvases/dl', { method: 'PUT', body: {} });
+    const a = await agentOn(d, ['dl']);
+    const v = await viewer(d, 'dl');
+    v.send({ t: 'threadOpen', reqId: 'r1', text: 'why does b learn faster?' });
+    await until(() => a.got.length > 0);
+    expect(a.got[0]).toMatchObject({ t: 'thread', canvasId: 'dl', thread: 't1' });
+    a.deliver(a.got[0]!.reqId);
+    expect(await v.take('threadDelivery')).toMatchObject({ board: 'dl', id: 't1', result: 'agent', agent: { key: 'p4242' } });
+
+    // A status change alone wakes nobody.
+    v.send({ t: 'threadPost', reqId: 'r2', id: 't1', tags: ['P2'] });
+    await v.take('threadSent');
+    await sleep(100);
+    expect(a.got).toHaveLength(1);
+
+    await apiJson(d, '/api/canvases/dl/threads/t1', { body: { text: 'Same rate; more episodes.' } });
+    expect((await v.take('thread', (m) => m.thread.status === 'answered')).thread.messages.at(-1)).toMatchObject({ author: 'agent', text: 'Same rate; more episodes.' });
+  });
+
+  it('a thread message the agent does not take in time stays waiting', async () => {
+    const d = await start({ handoffTimeoutMs: 100 });
+    await apiJson(d, '/api/canvases/slow', { method: 'PUT', body: {} });
+    await agentOn(d, ['slow']);
+    const v = await viewer(d, 'slow');
+    v.send({ t: 'threadOpen', reqId: 'r', text: 'anyone?' });
+    expect(await v.take('threadDelivery')).toMatchObject({ result: 'waiting' });
+    // Not turned into a note: the thread is the record.
+    expect((await apiJson(d, '/api/canvases/slow')).body.notes).toEqual([]);
+  });
+
+  it('threads survive a restart and travel with saved copies to a board without threads', async () => {
+    const d = await start();
+    await apiJson(d, '/api/canvases/sv/elements', { body: { elements: [el('a')] } });
+    await apiJson(d, '/api/canvases/sv/threads', { body: { text: 'keep me', actor: 'human' } });
+    const saved = (await apiJson(d, '/api/canvases/sv/save', { body: { name: 'With threads' } })).body;
+    expect(saved).not.toHaveProperty('threads');
+    await d.close();
+    daemons.splice(daemons.indexOf(d), 1);
+
+    const d2 = await start();
+    expect((await apiJson(d2, '/api/canvases/sv/threads')).body.map((t: { title: string }) => t.title)).toEqual(['keep me']);
+    await apiJson(d2, '/api/canvases/fresh', { method: 'PUT', body: {} });
+    const v = await viewer(d2, 'fresh');
+    await apiJson(d2, '/api/canvases/fresh/load', { body: { saved: saved.id } });
+    expect((await v.take('thread')).thread).toMatchObject({ board: 'fresh', title: 'keep me' });
+    expect((await apiJson(d2, '/api/canvases/fresh/threads', { body: { text: 'next' } })).body.id).toBe('t2');
+  });
+});
+
+describe('comment threads and nesting', () => {
+  it("a board card added while a parent is open brings the child's threads into the parent's list", async () => {
+    const d = await start();
+    await apiJson(d, '/api/canvases/kid', { method: 'PUT', body: {} });
+    await apiJson(d, '/api/canvases/kid/threads', { body: { text: 'from before', actor: 'human' } });
+    const parent = await viewer(d, 'mom');
+    expect((await parent.take('threads')).threads).toEqual([]);
+    await apiJson(d, '/api/canvases/mom/elements', { body: { elements: [el('card', { type: 'embeddable', link: 'board:kid' })] } });
+    expect((await parent.take('threads')).threads.map((t) => [t.board, t.id])).toEqual([['kid', 't1']]);
+  });
+});

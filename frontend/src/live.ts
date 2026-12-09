@@ -2,6 +2,7 @@ import { CaptureUpdateAction, FONT_FAMILY, restoreElements } from '@excalidraw/e
 import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types';
 import type { BinaryFileData, BinaryFiles, ExcalidrawImperativeAPI } from '@excalidraw/excalidraw/types';
 import type { Actor, AgentSession, AgentTargets, BinaryFile, BoardPreference, CanvasSnapshot, CanvasSummary, ClientMessage, ExElement, Handoff, HandoffResult, NewPreference, Preference, SavedSummary, ServerMessage, ViewerPrefs, ViewerRequestType } from '../../src/shared/protocol';
+import type { BoardThread, NewThread, ThreadPost } from '../../src/shared/threads';
 import { connect, type LinkStatus } from './connection';
 import { pulseHighlight } from './highlight';
 import { handleRequest, type RequestContext } from './requests';
@@ -23,6 +24,11 @@ export interface LiveEvents {
   dark(): boolean;
   /** Synced through the daemon's own address because the page's failed; local edits have left the page. */
   fellBack(): void;
+  /** Threads of this board and its nested boards: the whole list on connect, then one change at a time. */
+  threads(list: BoardThread[]): void;
+  thread(change: { thread: BoardThread } | { removed: { board: string; id: string } }): void;
+  /** Where the human's message in a thread went: a session (named), or waiting for one. */
+  threadDelivery(board: string, id: string, result: 'agent' | 'waiting', agent?: AgentSession): void;
 }
 
 export interface Live {
@@ -43,6 +49,11 @@ export interface Live {
   nest(req: { board: string } | { title: string }): Promise<CanvasSummary>;
   /** Every live board, newest first, to pick one to nest. */
   boards(): Promise<CanvasSummary[]>;
+  /** Opens a thread on this board; edits not sent yet go first, so the agent sees what it is pinned to. */
+  openThread(input: NewThread): Promise<BoardThread>;
+  /** A message, status or read mark on a thread of this board or a nested one. */
+  postThread(board: string, id: string, post: ThreadPost): Promise<BoardThread>;
+  removeThread(board: string, id: string): boolean;
   stop(): void;
 }
 
@@ -267,6 +278,16 @@ export function startLive(api: ExcalidrawImperativeAPI, wsUrls: string[], ev: Li
         return settleAsk(msg.reqId, msg.ok ? { value: msg.board } : { error: msg.error });
       case 'boards':
         return settleAsk(msg.reqId, { value: msg.boards });
+      case 'threadSent':
+        return settleAsk(msg.reqId, msg.ok ? { value: msg.thread } : { error: msg.error });
+      case 'threads':
+        return ev.threads(msg.threads);
+      case 'thread':
+        return ev.thread({ thread: msg.thread });
+      case 'threadRemoved':
+        return ev.thread({ removed: { board: msg.board, id: msg.id } });
+      case 'threadDelivery':
+        return ev.threadDelivery(msg.board, msg.id, msg.result, msg.agent);
       case 'preferenceAdded':
         return settleAdd(msg.reqId, msg.ok ? { preference: msg.preference } : { error: msg.error });
       case 'error':
@@ -333,6 +354,12 @@ export function startLive(api: ExcalidrawImperativeAPI, wsUrls: string[], ev: Li
     },
     nest: (req) => ask<CanvasSummary>((reqId) => ({ t: 'nest', reqId, ...req })),
     boards: () => ask<CanvasSummary[]>((reqId) => ({ t: 'boards', reqId })),
+    openThread(input) {
+      throttle.flush();
+      return ask<BoardThread>((reqId) => ({ t: 'threadOpen', reqId, ...input }));
+    },
+    postThread: (board, id, post) => ask<BoardThread>((reqId) => ({ t: 'threadPost', reqId, board, id, ...post })),
+    removeThread: (board, id) => conn.send({ t: 'threadRemove', board, id }),
     stop() {
       throttle.flush();
       throttle.cancel();

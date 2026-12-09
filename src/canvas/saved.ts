@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { sha6, slug } from '../shared/ids.js';
 import { CANVAS_ID_PATTERN, type BinaryFile, type ExElement, type SavedBoard, type SavedSummary } from '../shared/protocol.js';
 import { DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, matchTerms, oneLine, searchTerms, textLines, type Match } from './search.js';
+import { parseStoredThreads, type Thread } from '../shared/threads.js';
 import { NotFoundError, ValidationError, referencedFileIds, validateElements } from './store.js';
 
 export interface SavedStoreOptions {
@@ -16,6 +17,8 @@ export interface SaveInput {
   workspace?: string;
   elements: ExElement[];
   files: Record<string, BinaryFile>;
+  /** The board's comment threads, kept with the copy. */
+  threads?: Thread[];
 }
 
 interface Entry extends SavedSummary {
@@ -63,6 +66,7 @@ export class SavedStore {
       ...(input.workspace ? { workspace: input.workspace } : {}),
       elements,
       files: Object.fromEntries(Object.entries(input.files).filter(([fileId]) => keep.has(fileId))),
+      ...(input.threads?.length ? { threads: input.threads } : {}),
     };
     const file = this.filePath(board.id);
     const tmp = `${file}.tmp-${process.pid}`;
@@ -118,7 +122,7 @@ export class SavedStore {
   }
 
   private entry(board: SavedBoard): Entry {
-    const { elements: _elements, files: _files, ...rest } = board;
+    const { elements: _elements, files: _files, threads: _threads, ...rest } = board;
     return { ...rest, lines: textLines(board.elements) };
   }
 
@@ -150,6 +154,7 @@ export class SavedStore {
       ...(typeof raw.workspace === 'string' && raw.workspace ? { workspace: raw.workspace } : {}),
       elements,
       files: isObject(raw.files) ? (raw.files as Record<string, BinaryFile>) : {},
+      ...(Array.isArray(raw.threads) ? { threads: parseStoredThreads(raw.threads) } : {}),
     };
   }
 }

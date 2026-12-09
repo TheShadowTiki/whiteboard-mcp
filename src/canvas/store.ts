@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   CANVAS_ID_PATTERN,
   incomingWins,
+  parseBoardLink,
   type Actor,
   type ApplyResponse,
   type BinaryFile,
@@ -17,6 +18,7 @@ import {
   type ChangesResponse,
   type ExElement,
 } from '../shared/protocol.js';
+import { nextThreadNumber, openThread, parseNewThread, parseStoredThreads, parseThreadPost, postToThread, ThreadInputError, type Thread } from '../shared/threads.js';
 import { DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, matchTerms, searchTerms, textLines, type Match } from './search.js';
 
 export class ValidationError extends Error {
@@ -57,6 +59,9 @@ interface CanvasFile {
   notes: CanvasNote[];
   /** This board's own preference choices: preference id → on/off. */
   prefs?: Record<string, boolean>;
+  threads?: Thread[];
+  /** The next thread number, so a deleted thread's number is never reused. */
+  threadSeq?: number;
 }
 
 interface Canvas {
@@ -70,6 +75,8 @@ interface Canvas {
   files: Map<string, BinaryFile>;
   notes: CanvasNote[];
   prefs: Record<string, boolean>;
+  threads: Thread[];
+  threadSeq: number;
   log: ChangeRecord[];
   /** The log holds every record with rev > logBase. */
   logBase: number;
@@ -130,6 +137,16 @@ function validateFiles(files: unknown, now: number): BinaryFile[] {
     const f = file as BinaryFile;
     return { id: f.id, mimeType: f.mimeType, dataURL: f.dataURL, created: isFiniteNumber(f.created) ? f.created : now };
   });
+}
+
+/** Thread rules broken by the input are the caller's error (400). */
+function threadInput<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    if (err instanceof ThreadInputError) throw new ValidationError(err.message);
+    throw err;
+  }
 }
 
 export function referencedFileIds(elements: Iterable<ExElement>): Set<string> {
@@ -218,7 +235,7 @@ export class CanvasStore {
     let c = this.load(id);
     if (!c) {
       const now = this.now();
-      c = { id, title: title || id, rev: 0, updatedAt: now, elements: new Map(), files: new Map(), notes: [], prefs: {}, log: [], logBase: 0, dirty: false, lastAccess: now };
+      c = { id, title: title || id, rev: 0, updatedAt: now, elements: new Map(), files: new Map(), notes: [], prefs: {}, threads: [], threadSeq: 1, log: [], logBase: 0, dirty: false, lastAccess: now };
       this.canvases.set(id, c);
       this.markDirty(c);
     } else if (title && title !== c.title) {
@@ -267,6 +284,16 @@ export class CanvasStore {
       notes: [...c.notes],
       viewers,
     };
+  }
+
+  /** The boards shown inside this one (live `board:` cards), in drawing order. */
+  linkedBoards(id: string): string[] {
+    const out = new Set<string>();
+    for (const el of this.get(id).elements.values()) {
+      const child = el.isDeleted || el.type !== 'embeddable' ? undefined : parseBoardLink(el.link);
+      if (child && child !== id) out.add(child);
+    }
+    return [...out];
   }
 
   /** Current stored state (including tombstones) of the given element ids. */
@@ -366,6 +393,55 @@ export class CanvasStore {
     if (c.notes.length > this.maxNotes) c.notes.splice(0, c.notes.length - this.maxNotes);
     this.markDirty(c);
     return note;
+  }
+
+  /** The board's comment threads, oldest first. */
+  threads(id: string): Thread[] {
+    return structuredClone(this.get(id).threads);
+  }
+
+  thread(id: string, threadId: string): Thread {
+    return structuredClone(this.findThread(this.get(id), threadId));
+  }
+
+  /** Opens a thread with its first message; `input` is validated here. */
+  openThread(id: string, input: unknown, author: Actor): Thread {
+    const c = this.get(id);
+    const thread = threadInput(() => openThread(c.threads, parseNewThread(input), author, this.now(), c.threadSeq));
+    c.threadSeq = Number(thread.id.slice(1)) + 1;
+    this.markDirty(c);
+    return structuredClone(thread);
+  }
+
+  /** A message, status, tags or read mark on a thread; `changed` is false when nothing was new. */
+  postThread(id: string, threadId: string, post: unknown, author: Actor): { thread: Thread; changed: boolean } {
+    const c = this.get(id);
+    const thread = this.findThread(c, threadId);
+    const changed = threadInput(() => postToThread(c.threads, thread, parseThreadPost(post), author, this.now()));
+    if (changed) this.markDirty(c);
+    return { thread: structuredClone(thread), changed };
+  }
+
+  /** Puts a saved copy's threads on a board that has none; false when it already has some. */
+  restoreThreads(id: string, threads: readonly Thread[]): boolean {
+    const c = this.get(id);
+    if (c.threads.length || !threads.length) return false;
+    c.threads = structuredClone([...threads]);
+    c.threadSeq = nextThreadNumber(c.threads, c.threadSeq);
+    this.markDirty(c);
+    return true;
+  }
+
+  removeThread(id: string, threadId: string): void {
+    const c = this.get(id);
+    c.threads.splice(c.threads.indexOf(this.findThread(c, threadId)), 1);
+    this.markDirty(c);
+  }
+
+  private findThread(c: Canvas, threadId: string): Thread {
+    const thread = c.threads.find((t) => t.id === threadId);
+    if (!thread) throw new NotFoundError(`no thread "${threadId}" on board "${c.id}"`);
+    return thread;
   }
 
   remove(id: string): boolean {
@@ -468,12 +544,14 @@ export class CanvasStore {
           files: new Map(Object.entries(data.files)),
           notes: data.notes,
           prefs: data.prefs ?? {},
+          threads: data.threads ?? [],
+          threadSeq: nextThreadNumber(data.threads ?? [], data.threadSeq),
           log: [],
           logBase: data.rev,
           dirty: false,
           lastAccess: now,
         }
-      : { id, title: id, rev: 0, updatedAt: now, elements: new Map(), files: new Map(), notes: [], prefs: {}, log: [], logBase: 0, dirty: false, lastAccess: now };
+      : { id, title: id, rev: 0, updatedAt: now, elements: new Map(), files: new Map(), notes: [], prefs: {}, threads: [], threadSeq: 1, log: [], logBase: 0, dirty: false, lastAccess: now };
     if (!data) renameSync(this.filePath(id), join(this.dir, `${id}.corrupt-${now}.json`));
     this.pruneTombstones(c);
     this.canvases.set(id, c);
@@ -506,6 +584,8 @@ export class CanvasStore {
       files,
       notes,
       prefs: parseOverrides(raw.prefs),
+      threads: parseStoredThreads(raw.threads),
+      ...(isFiniteNumber(raw.threadSeq) && Number.isInteger(raw.threadSeq) && raw.threadSeq > 0 ? { threadSeq: raw.threadSeq } : {}),
     };
   }
 
@@ -528,6 +608,7 @@ export class CanvasStore {
       files: Object.fromEntries(c.files),
       notes: c.notes,
       ...(Object.keys(c.prefs).length ? { prefs: c.prefs } : {}),
+      ...(c.threads.length || c.threadSeq > 1 ? { threads: c.threads, threadSeq: c.threadSeq } : {}),
     };
     const file = this.filePath(c.id);
     const tmp = `${file}.tmp-${process.pid}`;

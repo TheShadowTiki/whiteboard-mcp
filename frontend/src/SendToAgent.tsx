@@ -10,6 +10,8 @@ interface Props {
   send(h: Handoff): Promise<HandoffOutcome>;
   /** What the session it went to is called in the picker. */
   nameOf(key: string): string | undefined;
+  /** "Comment…": opens a thread pinned where the right-click was (selection, region or point). */
+  comment(h: Handoff & { text: string }): Promise<unknown>;
 }
 
 /** A right-click: where it was (scene and screen) and what was selected then. */
@@ -33,9 +35,10 @@ const selectedIds = (s: AppState) => Object.entries(s.selectedElementIds).filter
  * items to), and the marked region: Excalidraw forgets a drag box on release, so we keep it and draw it
  * until the next click, Escape, or until it's sent.
  */
-export function SendToAgent({ api, send, nameOf }: Props) {
+export function SendToAgent({ api, send, nameOf, comment }: Props) {
   const [menu, setMenu] = useState<Menu | null>(null);
-  const [writing, setWriting] = useState(false);
+  /** The form open under the menu: an instruction for Send to agent, or a thread's first message. */
+  const [writing, setWriting] = useState<false | 'send' | 'comment'>(false);
   const [text, setText] = useState('');
   const [region, setRegion] = useState<Region | null>(null);
   const [view, setView] = useState(() => api.getAppState());
@@ -48,6 +51,7 @@ export function SendToAgent({ api, send, nameOf }: Props) {
   const writingRef = useRef(writing);
   writingRef.current = writing;
   const field = useRef<HTMLInputElement>(null);
+  const area = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     const offChange = api.onChange((_elements, state) => {
@@ -100,8 +104,13 @@ export function SendToAgent({ api, send, nameOf }: Props) {
   }, [api]);
 
   useEffect(() => {
-    if (writing) field.current?.focus();
-  }, [writing]);
+    if (writing === 'send') field.current?.focus();
+    if (writing === 'comment') {
+      area.current?.focus();
+      // A thread's first message needs room: Excalidraw's own menu goes (writingRef keeps ours open).
+      if (api.getAppState().contextMenu) api.updateScene({ appState: { contextMenu: null } });
+    }
+  }, [writing, api]);
 
   const close = () => {
     setMenu(null);
@@ -127,6 +136,17 @@ export function SendToAgent({ api, send, nameOf }: Props) {
         api.setToast({ message: `Not sent: ${err instanceof Error ? err.message : String(err)}`, closable: true });
       },
     );
+  };
+
+  const startThread = (m: Menu, message: string) => {
+    const h = handoffFor(m.point, m.ids, regionRef.current ?? undefined);
+    const sent = h.region;
+    close();
+    if (sent) setRegion(null);
+    comment({ ...h, text: message }).catch((err: unknown) => {
+      if (sent) setRegion((current) => current ?? sent);
+      api.setToast({ message: `No thread opened: ${err instanceof Error ? err.message : String(err)}`, closable: true });
+    });
   };
 
   // Act on pointer-down: Excalidraw closes its menu (and with it our button) on any pointer-down outside it.
@@ -158,12 +178,48 @@ export function SendToAgent({ api, send, nameOf }: Props) {
           <button type="button" className="xl-handoff-send" onPointerDown={act(() => go(menu, ''))}>
             {inRegion ? 'Send region to agent' : 'Send to agent'}
           </button>
-          <button type="button" className="xl-handoff-more" onPointerDown={act(() => setWriting(true))}>
+          <button type="button" className="xl-handoff-more" onPointerDown={act(() => setWriting('send'))}>
             Add instruction…
+          </button>
+          <button type="button" className="xl-handoff-more" data-testid="comment-start" onPointerDown={act(() => setWriting('comment'))}>
+            Comment…
           </button>
         </div>
       )}
-      {menu && writing && (
+      {menu && writing === 'comment' && (
+        <form
+          className="xl-handoff xl-handoff--form xl-handoff--comment"
+          data-testid="comment-form"
+          style={{ left, top }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (text.trim()) startThread(menu, text.trim());
+          }}
+        >
+          <textarea
+            ref={area}
+            value={text}
+            rows={3}
+            maxLength={4000}
+            placeholder={inRegion ? 'Ask about this region… (Enter sends, Shift+Enter new line)' : 'Ask about this… (Enter sends, Shift+Enter new line)'}
+            aria-label="Start a thread"
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === 'Escape') close();
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                if (text.trim()) startThread(menu, text.trim());
+              }
+            }}
+          />
+          <button type="submit" className="xl-send" disabled={!text.trim()}>
+            Comment
+          </button>
+        </form>
+      )}
+      {menu && writing === 'send' && (
         <form
           className="xl-handoff xl-handoff--form"
           data-testid="handoff-form"

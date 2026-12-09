@@ -1,7 +1,7 @@
 /** The message an agent session gets when the human sends part of a board to it ("Send to agent"). */
 import { describeScene } from '../shared/describe.js';
 import { idsInRegion, idsNear, resolveIds } from '../shared/handoff.js';
-import type { BoardPreference, ExElement, Region, ServerAgentMessage } from '../shared/protocol.js';
+import type { BoardPreference, ExElement, Region, AgentHandoff } from '../shared/protocol.js';
 
 /** "Nearby" for a right-click with nothing selected, in scene px. */
 export const NEAR_RADIUS = 150;
@@ -23,7 +23,7 @@ function describe(elements: ExElement[], ids: string[]): string[] {
   return lines.map((l) => `  ${l}`);
 }
 
-export function formatHandoff(h: ServerAgentMessage, elements: ExElement[], prefs: readonly BoardPreference[] = []): string {
+export function formatHandoff(h: AgentHandoff, elements: ExElement[], prefs: readonly BoardPreference[] = []): string {
   const name = h.title ? `"${h.title}" [${h.canvasId}]` : `[${h.canvasId}]`;
   const lines = [`Whiteboard: the human sent you part of the board ${name} with "Send to agent".`];
   if (h.text) lines.push(`Instruction: ${JSON.stringify(h.text)}`);

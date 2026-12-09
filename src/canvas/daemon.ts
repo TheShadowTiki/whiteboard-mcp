@@ -15,6 +15,7 @@ import {
   VIEWER_MEDIA,
   VIEWER_PEEK,
   MEDIA_ID_PATTERN,
+  parseBoardLink,
   parseViewerPath,
   type Actor,
   type BoardPeek,
@@ -33,6 +34,7 @@ import {
   type ViewerRequestType,
 } from '../shared/protocol.js';
 import { HandoffInputError, parseBoards, parseHandoff } from '../shared/handoff.js';
+import { THREAD_ID_PATTERN, type BoardThread, type Thread } from '../shared/threads.js';
 import { resolvePreferences } from '../shared/preferences.js';
 import { PreferenceStore } from './preferences.js';
 import { uniqueBoardId } from '../shared/ids.js';
@@ -145,6 +147,9 @@ interface HostWait {
 const DEFAULT_SHOW_TIMEOUT_MS = 5_000;
 const DEFAULT_HANDOFF_TIMEOUT_MS = 5_000;
 const MAX_REQ_ID = 64;
+/** How far a board's thread list reaches into the boards nested in it. */
+const MAX_TREE_BOARDS = 50;
+const MAX_TREE_DEPTH = 4;
 /** Panel hosts look for a new daemon every few seconds (daemon.json), so a fresh daemon gives them this long. */
 const DEFAULT_HOST_GRACE_MS = 5_000;
 const MAX_HOST_FOLDERS = 64;
@@ -430,7 +435,12 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   function broadcastApplied(canvasId: string, result: ApplyResponse, actor: Actor, files: unknown, except?: Viewer): ApplyResponse {
     const sentFiles = Array.isArray(files) && files.length ? (files as BinaryFile[]) : undefined;
     if (result.applied.length || sentFiles) {
-      broadcast(canvasId, { t: 'elements', rev: result.rev, actor, elements: store.pick(canvasId, result.applied), ...(sentFiles ? { files: sentFiles } : {}) }, except);
+      const changed = store.pick(canvasId, result.applied);
+      broadcast(canvasId, { t: 'elements', rev: result.rev, actor, elements: changed, ...(sentFiles ? { files: sentFiles } : {}) }, except);
+      // A board card came or went: the thread lists of this board (and boards it is nested in) change with it.
+      if (changed.some((el) => parseBoardLink(el.link))) {
+        for (const watched of [...viewersByCanvas.keys()]) if (boardTree(watched).includes(canvasId)) broadcast(watched, { t: 'threads', threads: treeThreads(watched) });
+      }
     }
     return result;
   }
@@ -459,7 +469,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   /** Saves a frozen copy of the board to the library, named after the board unless a name is given. */
   function saveBoard(canvasId: string, name: unknown): SavedSummary {
     const snap = store.snapshot(canvasId);
-    return saved.save({ name: name ?? snap.title, source: canvasId, workspace: store.summaryOf(canvasId).workspace, elements: snap.elements, files: snap.files });
+    return saved.save({ name: name ?? snap.title, source: canvasId, workspace: store.summaryOf(canvasId).workspace, elements: snap.elements, files: snap.files, threads: store.threads(canvasId) });
   }
 
   /** The `q`, `workspace` and `limit` parameters of a search request. */
@@ -583,6 +593,129 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     if (agent.ws.readyState !== WebSocket.OPEN) return;
     if (agent.ws.bufferedAmount > MAX_SOCKET_BUFFER) return void agent.ws.terminate();
     agent.ws.send(JSON.stringify(msg));
+  }
+
+  /**
+   * A board and the boards nested in it (breadth first, itself first), as far as `MAX_TREE_BOARDS` boards and
+   * `MAX_TREE_DEPTH` levels; boards that don't exist are skipped.
+   */
+  function boardTree(root: string): string[] {
+    const seen = new Set<string>();
+    let level = [root];
+    for (let depth = 0; level.length && depth <= MAX_TREE_DEPTH; depth++) {
+      const next: string[] = [];
+      for (const id of level) {
+        if (seen.has(id) || seen.size >= MAX_TREE_BOARDS || !store.has(id)) continue;
+        seen.add(id);
+        next.push(...store.linkedBoards(id));
+      }
+      level = next;
+    }
+    return [...seen];
+  }
+
+  const onBoard = (board: string, thread: Thread): BoardThread => ({ ...thread, board, boardTitle: store.summaryOf(board).title });
+
+  /** The threads of a board and of the boards nested in it. */
+  function treeThreads(root: string): BoardThread[] {
+    return boardTree(root).flatMap((board) => store.threads(board).map((t) => onBoard(board, t)));
+  }
+
+  /** Tells the viewers of every board whose tree holds `board` (its own, and its parents'). */
+  function pushThread(board: string, msg: ServerMessage): void {
+    for (const watched of [...viewersByCanvas.keys()]) if (watched === board || boardTree(watched).includes(board)) broadcast(watched, msg);
+  }
+
+  function threadId(raw: unknown): string {
+    if (typeof raw !== 'string' || !THREAD_ID_PATTERN.test(raw)) throw new ValidationError('id must be a thread id like t3');
+    return raw;
+  }
+
+  /** A board a viewer names for a thread: its own by default, else any existing board. */
+  function threadBoard(viewer: Viewer, raw: unknown): string {
+    if (raw === undefined || raw === viewer.canvasId) return viewer.canvasId;
+    if (typeof raw !== 'string' || !CANVAS_ID_PATTERN.test(raw) || !store.has(raw)) throw new ValidationError('no such board');
+    return raw;
+  }
+
+  /**
+   * The human wrote in a thread: tells the session this viewer pinned, else the most recent one on the thread's
+   * board, else on the viewer's board (a parent the agent works on). Nothing becomes a note: the thread itself
+   * stays unread for the agent until it reads it.
+   */
+  function deliverThread(viewer: Viewer, board: string, thread: Thread): void {
+    const agent = (viewer.pinned ? agentByKey(viewer.pinned) : undefined) ?? pickAgent(board) ?? pickAgent(viewer.canvasId);
+    const tell = (result: 'agent' | 'waiting') => send(viewer, { t: 'threadDelivery', board, id: thread.id, result, ...(result === 'agent' && agent ? { agent: agentInfo(agent, board) } : {}) });
+    if (!agent) return tell('waiting');
+    const id = randomUUID();
+    const finish = (ok: boolean, error?: string) => {
+      if (!pendingHandoffs.delete(id)) return;
+      clearTimeout(timer);
+      if (!ok) log(`thread message not delivered: ${error ?? 'unknown'}`);
+      tell(ok ? 'agent' : 'waiting');
+    };
+    const timer = setTimeout(() => finish(false, 'timeout'), handoffTimeoutMs);
+    pendingHandoffs.set(id, { agent, finish });
+    sendAgent(agent, { t: 'thread', reqId: id, canvasId: board, title: store.summaryOf(board).title, at: Date.now(), thread: thread.id });
+  }
+
+  /** A viewer opens or writes in a thread: answered at once, then delivered to the agent when it has text. */
+  function viewerThread(viewer: Viewer, msg: Record<string, unknown>): void {
+    const reqId = typeof msg.reqId === 'string' && msg.reqId && msg.reqId.length <= MAX_REQ_ID ? msg.reqId : undefined;
+    if (!reqId) throw new ValidationError(`reqId must be a string of at most ${MAX_REQ_ID} characters`);
+    let board: string;
+    let thread: Thread;
+    let changed = true;
+    try {
+      if (msg.t === 'threadOpen') {
+        board = viewer.canvasId;
+        store.ensure(board);
+        thread = store.openThread(board, msg, 'human');
+      } else {
+        board = threadBoard(viewer, msg.board);
+        ({ thread, changed } = store.postThread(board, threadId(msg.id), msg, 'human'));
+      }
+    } catch (err) {
+      if (!(err instanceof ValidationError || err instanceof NotFoundError)) throw err;
+      return send(viewer, { t: 'threadSent', reqId, ok: false, error: err.message });
+    }
+    const out = onBoard(board, thread);
+    send(viewer, { t: 'threadSent', reqId, ok: true, thread: out });
+    if (changed) pushThread(board, { t: 'thread', thread: out });
+    if (typeof msg.text === 'string' && msg.text.trim()) deliverThread(viewer, board, thread);
+  }
+
+  /** REST: a board's threads, one thread, or a change to one (the agent's tool, the CLI). */
+  async function handleThreads(req: IncomingMessage, res: ServerResponse, url: URL, id: string, rest: string[]): Promise<void> {
+    const method = req.method ?? 'GET';
+    if (!store.has(id)) throw new HttpError(404, 'canvas_not_found');
+    if (!rest.length) {
+      if (method === 'GET') return sendJson(res, 200, url.searchParams.get('tree') === '1' ? treeThreads(id) : store.threads(id).map((t) => onBoard(id, t)));
+      if (method !== 'POST') throw new HttpError(405, 'method_not_allowed');
+      const body = await readJson(req);
+      const thread = onBoard(id, store.openThread(id, body, parseActor(body.actor, 'agent')));
+      pushThread(id, { t: 'thread', thread });
+      return sendJson(res, 200, thread);
+    }
+    if (rest.length !== 1) throw new HttpError(404, 'not_found');
+    let tid: string;
+    try {
+      tid = threadId(decodeURIComponent(rest[0]!));
+    } catch {
+      throw new HttpError(400, 'invalid thread id');
+    }
+    if (method === 'GET') return sendJson(res, 200, onBoard(id, store.thread(id, tid)));
+    if (method === 'DELETE') {
+      store.removeThread(id, tid);
+      pushThread(id, { t: 'threadRemoved', board: id, id: tid });
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method !== 'POST') throw new HttpError(405, 'method_not_allowed');
+    const body = await readJson(req);
+    const { thread, changed } = store.postThread(id, tid, body, parseActor(body.actor, 'agent'));
+    const out = onBoard(id, thread);
+    if (changed) pushThread(id, { t: 'thread', thread: out });
+    return sendJson(res, 200, out);
   }
 
   /** What a handoff no session took looks like as a note, so the agent still finds it on its next read. */
@@ -728,6 +861,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     const requireCanvas = () => {
       if (!store.has(id)) throw new HttpError(404, 'canvas_not_found');
     };
+    if (parts[1] === 'threads') return handleThreads(req, res, url, id, parts.slice(2));
     const route = `${method} ${sub}`;
     switch (route) {
       case 'GET ':
@@ -776,7 +910,9 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         const board = saved.get(body.saved);
         const actor = parseActor(body.actor, 'agent');
         const files = Object.values(board.files);
-        return sendJson(res, 200, broadcastApplied(id, store.replace(id, board.elements, actor, files), actor, files));
+        const result = broadcastApplied(id, store.replace(id, board.elements, actor, files), actor, files);
+        if (board.threads?.length && store.restoreThreads(id, board.threads)) for (const t of store.threads(id)) pushThread(id, { t: 'thread', thread: onBoard(id, t) });
+        return sendJson(res, 200, result);
       }
       case 'GET changes': {
         const since = Number(url.searchParams.get('since') ?? 0);
@@ -1057,6 +1193,15 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
           }
           return handoff(viewer, reqId, h);
         }
+        case 'threadOpen':
+        case 'threadPost':
+          return viewerThread(viewer, msg);
+        case 'threadRemove': {
+          const board = threadBoard(viewer, msg.board);
+          const id = threadId(msg.id);
+          store.removeThread(board, id);
+          return pushThread(board, { t: 'threadRemoved', board, id });
+        }
         case 'target': {
           if (msg.key !== null && (typeof msg.key !== 'string' || !msg.key || msg.key.length > MAX_REQ_ID)) throw new ValidationError('key must be a session key or null');
           // A session that left meanwhile can't be pinned; the answer shows the viewer what it is on instead.
@@ -1198,6 +1343,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       send(viewer, { t: 'snapshot', canvas: store.snapshot(canvasId, viewers.size) });
       send(viewer, { t: 'prefs', prefs });
       send(viewer, { t: 'preferences', preferences: boardPreferences(canvasId) });
+      send(viewer, { t: 'threads', threads: treeThreads(canvasId) });
       send(viewer, { t: 'agents', ...targetsFor(viewer) });
     } catch (err) {
       log(`snapshot failed: ${String(err)}`);
