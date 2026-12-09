@@ -98,7 +98,7 @@ export function BoardCard({ id, theme, active, onOpen }: { id: string; theme: 'l
           Open board ↗
         </button>
       ) : (
-        <div className="xl-board-card__hint">Click to open</div>
+        <div className="xl-board-card__hint">Click to open · middle-click for a new tab</div>
       )}
     </div>
   );

@@ -35,6 +35,41 @@ test('a nested board shows a live preview, opens on click, and offers the way ba
   await expect(page.getByTestId('board-up')).toHaveCount(0);
 });
 
+test('middle click on a nested board opens it in a new tab with the way back up; a middle drag still pans', async ({ page, rest, canvasId, request }) => {
+  const { buildElements } = await shared();
+  const child = `${canvasId}-tab`;
+  const headers = { Authorization: `Bearer ${TOKEN}` };
+  expect((await request.put(api.canvas(canvasId), { headers, data: { title: 'Outer' } })).status()).toBe(200);
+  await rest.post(api.elements(canvasId), { elements: buildElements([{ id: 'nest', type: 'board', board: child, x: 100, y: 100 }], []).elements });
+  await openViewer(page, canvasId);
+  await expect(page.getByTestId('nested-board')).toBeVisible();
+
+  const c = await toViewport(page, 100 + 240, 100 + 160);
+  const opened = page.context().waitForEvent('page');
+  await page.mouse.move(c.x, c.y);
+  await page.mouse.down({ button: 'middle' });
+  await page.mouse.up({ button: 'middle' });
+  const tab = await opened;
+  await tab.waitForURL(`**/c/${child}/${TOKEN}/`);
+  await expect(tab.getByTestId('board-up')).toHaveText('↑ Outer');
+  await tab.close();
+  // This tab stayed on its board, with its own trail untouched.
+  expect(page.url()).toContain(`/c/${canvasId}/`);
+  await expect(page.getByTestId('board-up')).toHaveCount(0);
+
+  // A middle drag over the card pans and opens nothing.
+  let extra = 0;
+  page.context().on('page', () => extra++);
+  const from = await page.getByTestId('nested-board').boundingBox();
+  await page.mouse.move(c.x, c.y);
+  await page.mouse.down({ button: 'middle' });
+  await page.mouse.move(c.x + 80, c.y + 40, { steps: 5 });
+  await page.mouse.up({ button: 'middle' });
+  await expect.poll(async () => (await page.getByTestId('nested-board').boundingBox())?.x).toBeCloseTo((from?.x ?? 0) + 80, 0);
+  await page.waitForTimeout(300);
+  expect(extra).toBe(0);
+});
+
 test('a nested board that does not exist yet says so', async ({ page, rest, canvasId }) => {
   const { buildElements } = await shared();
   await rest.post(api.elements(canvasId), { elements: buildElements([{ id: 'nest', type: 'board', board: `${canvasId}-missing`, x: 0, y: 0 }], []).elements });
