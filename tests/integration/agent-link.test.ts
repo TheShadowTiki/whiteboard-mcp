@@ -68,3 +68,37 @@ describe('agent link: the session as the board\'s picker shows it', () => {
     await until(() => targets().sessions.length === 1);
   });
 });
+
+describe('agent link: comment threads', () => {
+  it('tells the session what the human wrote in a thread and confirms delivery', async () => {
+    const { d } = await setup();
+    const { CanvasClient } = await import('../../src/canvas/client.js');
+    const real = Object.assign(Object.create(CanvasClient.prototype), { endpoint: { baseUrl: `http://127.0.0.1:${d.port}`, token: d.token, version: '0' }, opts: {} }) as CanvasClient;
+    const delivered: string[] = [];
+    const link = new AgentLink({
+      inbox: { socket: '/unused', token: 't' },
+      connect: async () => real,
+      deliver: async (_inbox, text) => void delivered.push(text),
+      identity: {},
+      name: () => undefined,
+      alive: () => true,
+      minRetryMs: 20,
+    });
+    cleanups.push(() => link.stop());
+    link.start();
+    await until(() => d.stats().agents === 1);
+    link.used('chat', 'b1');
+
+    const ws = new WebSocket(`ws://127.0.0.1:${d.port}/ws?canvas=b1&token=${d.token}`);
+    cleanups.push(() => ws.terminate());
+    const got: ServerMessage[] = [];
+    ws.on('message', (m) => got.push(JSON.parse(String(m)) as ServerMessage));
+    await new Promise((r) => ws.once('open', r));
+    await new Promise((r) => setTimeout(r, 50));
+    ws.send(JSON.stringify({ t: 'threadOpen', reqId: 'r', text: 'why skirt the basin edge?' }));
+    await until(() => got.some((m) => m.t === 'threadDelivery'));
+    expect(got.find((m) => m.t === 'threadDelivery')).toMatchObject({ result: 'agent' });
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toMatch(/^Whiteboard: the human opened thread t1 "why skirt the basin edge\?" on the board \[b1\]/);
+  });
+});

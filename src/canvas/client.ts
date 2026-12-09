@@ -23,6 +23,7 @@ import {
   type ShowRequest,
   type ViewerRequestType,
 } from '../shared/protocol.js';
+import type { BoardThread, NewThread, ThreadPost } from '../shared/threads.js';
 
 export class CanvasError extends Error {
   constructor(message: string, readonly status: number, readonly code: string) {
@@ -221,6 +222,28 @@ export class CanvasClient {
   /** Turns a preference on or off for a board; null follows its default again. */
   setBoardPreference(id: string, prefId: string, active: boolean | null): Promise<BoardPreference[]> {
     return this.call('POST', API.boardPreferences(id), { id: prefId, active });
+  }
+
+  /** A board's threads; with `tree`, its nested boards' too. */
+  threads(id: string, tree = false): Promise<BoardThread[]> {
+    return this.call('GET', API.threads(id, tree));
+  }
+
+  thread(id: string, thread: string): Promise<BoardThread> {
+    return this.call('GET', API.thread(id, thread));
+  }
+
+  openThread(id: string, input: NewThread, actor: Actor = 'agent'): Promise<BoardThread> {
+    return this.call('POST', API.threads(id), { ...input, actor });
+  }
+
+  /** A message, status, tags or read mark on a thread. */
+  postThread(id: string, thread: string, post: ThreadPost, actor: Actor = 'agent'): Promise<BoardThread> {
+    return this.call('POST', API.thread(id, thread), { ...post, actor });
+  }
+
+  async removeThread(id: string, thread: string): Promise<void> {
+    await this.call('DELETE', API.thread(id, thread));
   }
 
   addNote(id: string, text: string): Promise<CanvasNote> {
