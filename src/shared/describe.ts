@@ -1,4 +1,4 @@
-import { parseBoardLink, type Actor, type ChangeRecord, type ExElement } from './protocol.js';
+import { parseBoardLink, parseMediaLink, type Actor, type ChangeRecord, type ElementMedia, type ExElement } from './protocol.js';
 
 interface Binding {
   elementId?: string;
@@ -20,6 +20,7 @@ type El = ExElement & {
   angle?: number;
   locked?: boolean;
   link?: string | null;
+  customData?: { media?: ElementMedia; posterOf?: unknown };
 };
 
 const MAX_TEXT = 200;
@@ -98,6 +99,10 @@ class Scene {
       body = `${head} ${quote(textOf(el))} ${pos}`;
     } else if (el.type === 'freedraw') {
       body = `${head} hand sketch ${pos} ${size}`;
+    } else if (el.type === 'embeddable' && parseMediaLink(el.link)) {
+      return `video ${JSON.stringify(el.id)} ${mediaText(el.customData?.media)} ${pos} ${size}${attrs({ ...el, link: null, strokeColor: undefined })}`;
+    } else if (el.type === 'image' && typeof el.customData?.posterOf === 'string') {
+      return `image ${JSON.stringify(el.id)} poster of video ${JSON.stringify(el.customData.posterOf)}`;
     } else if (el.type === 'embeddable' && parseBoardLink(el.link)) {
       return `board ${JSON.stringify(el.id)} nested board [${parseBoardLink(el.link)}] ${pos} ${size}${attrs({ ...el, link: null })}`;
     } else if (FRAMES.has(el.type)) {
@@ -108,6 +113,16 @@ class Scene {
     }
     return body + attrs(el);
   }
+}
+
+const mb = (bytes: number): string => (bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`);
+
+/** A video's file: path, then what's known of it, e.g. `figures/run.mp4 (mp4 1050×630, 4.1 s, 2.3 MB)`. */
+export function mediaText(m: ElementMedia | undefined): string {
+  if (!m) return 'video';
+  const kind = m.mimeType.split('/')[1] ?? m.mimeType;
+  const facts = [`${kind}${m.width && m.height ? ` ${m.width}×${m.height}` : ''}`, m.durationMs ? `${(m.durationMs / 1000).toFixed(1)} s` : '', mb(m.bytes)].filter(Boolean);
+  return `${m.file} (${facts.join(', ')})`;
 }
 
 function attrs(el: El): string {

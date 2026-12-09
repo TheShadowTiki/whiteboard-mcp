@@ -376,6 +376,8 @@ export const API = {
   preferences: '/api/preferences',
   /** One preference: PATCH `{ everywhere?, text? }`, DELETE. */
   preference: (id: string) => `/api/preferences/${encodeURIComponent(id)}`,
+  /** Registers a video or GIF file to show on boards: POST a MediaRegistration, answered with a MediaEntry. */
+  media: '/api/media',
   /** A board's preferences: GET; POST `{ id, active }` (null follows the default again). */
   boardPreferences: (id: string) => `/api/canvases/${encodeURIComponent(id)}/preferences`,
   /**
@@ -432,6 +434,57 @@ export interface BoardPeek {
   exists: boolean;
   elements?: ExElement[];
   files?: Record<string, BinaryFile>;
+}
+
+/**
+ * Video on boards: an `embeddable` element whose link is `media:<mediaId>` plays a registered file (MP4, WebM or
+ * GIF) inside the board. Like `board:`, the link names the media only, never the token or the file's path. The
+ * file stays where it is: the daemon keeps a registry from media id to path and streams it from
+ * `media/<mediaId>` relative to the viewer page (HTTP Range, so the video can seek).
+ */
+export const MEDIA_LINK_PREFIX = 'media:';
+export const MEDIA_ID_PATTERN = /^[a-f0-9]{16}\.(?:mp4|webm|gif)$/;
+export const mediaLink = (id: string): string => `${MEDIA_LINK_PREFIX}${id}`;
+/** The media id a `media:<id>` link points at, or undefined for any other link. */
+export function parseMediaLink(link: unknown): string | undefined {
+  if (typeof link !== 'string' || !link.startsWith(MEDIA_LINK_PREFIX)) return undefined;
+  const id = link.slice(MEDIA_LINK_PREFIX.length);
+  return MEDIA_ID_PATTERN.test(id) ? id : undefined;
+}
+export const VIEWER_MEDIA = 'media/';
+
+/** Asks the daemon to serve a file: it must exist, be an MP4, WebM or GIF by its bytes, and lie inside `workspace`. */
+export interface MediaRegistration {
+  /** Absolute path. */
+  path: string;
+  /** Absolute folder the file must be inside. */
+  workspace: string;
+}
+
+/** A registered media file as the daemon knows it. */
+export interface MediaEntry {
+  id: string;
+  mimeType: string;
+  /** Absolute path, symlinks resolved. */
+  path: string;
+  bytes: number;
+  width?: number;
+  height?: number;
+  durationMs?: number;
+  frames?: number;
+}
+
+/**
+ * What a video element carries about its file in `customData.media`, so describing the board needs no lookup.
+ * `file` is the path relative to the workspace it was added from (its name only when outside).
+ */
+export interface ElementMedia {
+  file: string;
+  mimeType: string;
+  bytes: number;
+  width?: number;
+  height?: number;
+  durationMs?: number;
 }
 
 /**

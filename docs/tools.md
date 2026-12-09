@@ -10,7 +10,7 @@
 | `canvas_focus` | Scroll your view to some elements and pulse a highlight around them |
 | `canvas_screenshot` | PNG of the board, some elements, or exactly one area, so the agent can check its layout |
 | `canvas_mermaid` | Turn a Mermaid diagram into hand-drawn elements |
-| `canvas_image` | Put a picture from a file (PNG, JPEG, GIF, WebP, SVG: a plot, screenshot, figure) on the board |
+| `canvas_image` | Put a picture from a file (PNG, JPEG, GIF, WebP, SVG: a plot, screenshot, figure) on the board, or a video (MP4, WebM, animated GIF: a training timelapse, a simulation) that plays in the board and that the human can pause and seek. Videos stay on disk inside the workspace; `poster` gives exports and screenshots a picture to show instead |
 | `canvas_delete` | Delete elements, or clear the board |
 | `canvas_export` | Save the board as `.excalidraw` or `.png` in your project |
 | `canvas_save` | Save a frozen copy of the board to your library, so later chats can find it |

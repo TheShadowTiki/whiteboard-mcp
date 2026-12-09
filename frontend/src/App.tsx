@@ -1,16 +1,18 @@
-import { CaptureUpdateAction, Excalidraw, Footer, MainMenu, WelcomeScreen, useDevice } from '@excalidraw/excalidraw';
+import { CaptureUpdateAction, Excalidraw, Footer, MainMenu, WelcomeScreen, useDevice, viewportCoordsToSceneCoords } from '@excalidraw/excalidraw';
 import type { ExcalidrawImperativeAPI, UIOptions } from '@excalidraw/excalidraw/types';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { buildElements } from '../../src/shared/elements';
 import { drawDefaults } from '../../src/shared/preferences';
-import { parseBoardLink, type AgentTargets, type BoardPreference, type ThemeChoice } from '../../src/shared/protocol';
+import { parseBoardLink, parseMediaLink, type AgentTargets, type BoardPreference, type ThemeChoice } from '../../src/shared/protocol';
 import { readConfig, storage, type ThemePreference } from './config';
 import type { LinkStatus } from './connection';
 import { createFollower } from './follow';
 import { Icon } from './Icon';
 import { startLive, type Live } from './live';
-import { boardPageUrl, trail, type TrailStep } from './boardNav';
+import { boardAt, boardPageUrl, trail, type TrailStep } from './boardNav';
 import { BoardCard } from './nested';
+import { MediaCard } from './media';
+import { posterFixes } from './posters';
 import { NEST_ICON, NestForm, type NestChoice } from './NestForm';
 import { leaveDeadProxy } from './proxy';
 import { SAVE_ICON, SaveForm } from './SaveForm';
@@ -21,6 +23,8 @@ import { StatusPill } from './StatusPill';
 const FOLLOW_KEY = 'whiteboard-mcp:follow';
 const SAVE_SHORTCUT = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘S' : 'Ctrl+S';
 const SAVED_TOAST_MS = 4000;
+/** How far (px) a middle press may move and still be a click, not a pan. */
+const MIDDLE_CLICK_SLOP = 5;
 const FONT_IDS: Record<string, number> = { hand: 5, normal: 6, code: 8 };
 
 /**
@@ -165,14 +169,53 @@ export function App() {
   const titleRef = useRef(title);
   titleRef.current = title;
   const openBoard = useCallback(
-    (id: string) => {
+    (id: string, newTab = false) => {
       const url = boardPageUrl(id, window.location, config.directPage);
       if (!url) return void api?.setToast({ message: `Can't open board "${id}" from this view; ask your agent to open it.`, closable: true });
+      const before = trail.read();
       if (config.canvasId) trail.write([...trail.at(config.canvasId), { id: config.canvasId, title: titleRef.current || config.canvasId, url: window.location.href }]);
-      window.location.assign(url);
+      if (!newTab) return window.location.assign(url);
+      // The new tab starts with a copy of this tab's sessionStorage, so it gets the way back up; this tab keeps its own trail.
+      const tab = window.open(url, '_blank');
+      trail.write(before);
+      if (tab) tab.opener = null;
+      else api?.setToast({ message: 'The browser blocked the new tab.', closable: true });
     },
     [api, config],
   );
+  // Middle click on a nested board opens it in a new tab. Excalidraw pans on a middle drag, so only a press and release
+  // that barely moved counts. Capture phase: an inactive card lets pointer events through to the canvas, an active one doesn't.
+  const rootRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root || !api) return;
+    let down: { x: number; y: number } | undefined;
+    const onDown = (e: PointerEvent) => {
+      down = e.button === 1 ? { x: e.clientX, y: e.clientY } : undefined;
+    };
+    const onUp = (e: PointerEvent) => {
+      const start = down;
+      down = undefined;
+      if (e.button !== 1 || !start || Math.hypot(e.clientX - start.x, e.clientY - start.y) > MIDDLE_CLICK_SLOP) return;
+      const p = viewportCoordsToSceneCoords({ clientX: e.clientX, clientY: e.clientY }, api.getAppState());
+      const id = boardAt(api.getSceneElements(), p.x, p.y);
+      if (!id) return;
+      e.preventDefault();
+      openBoard(id, true);
+    };
+    // Linux pastes the selection and Windows starts autoscroll on a middle click; not over a board card.
+    const onAux = (e: MouseEvent) => {
+      if (e.button === 1 && (e.target as Element | null)?.closest?.('[data-testid="nested-board"]')) e.preventDefault();
+    };
+    root.addEventListener('pointerdown', onDown, true);
+    root.addEventListener('pointerup', onUp, true);
+    root.addEventListener('auxclick', onAux, true);
+    return () => {
+      root.removeEventListener('pointerdown', onDown, true);
+      root.removeEventListener('pointerup', onUp, true);
+      root.removeEventListener('auxclick', onAux, true);
+    };
+  }, [api, openBoard]);
   // Nesting a board by hand: the form, then a card placed beside the selected shape or in the middle of the view.
   const [nesting, setNesting] = useState<string | undefined>();
   const closeNest = useCallback(() => setNesting(undefined), []);
@@ -226,6 +269,20 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey, true);
   }, [config, startNest]);
 
+  // Video posters follow their video when the human moves, resizes or deletes it (frontend/src/posters.ts).
+  useEffect(() => {
+    if (!api) return;
+    return api.onChange((elements) => {
+      const fixes = posterFixes(elements as never);
+      if (!fixes.length) return;
+      const byId = new Map<string, unknown>(fixes.map((el) => [(el as { id: string }).id, el]));
+      api.updateScene({
+        elements: api.getSceneElementsIncludingDeleted().map((el) => (byId.get(el.id) ?? el) as typeof el),
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+    });
+  }, [api]);
+
   const goUp = useCallback(() => {
     if (!up) return;
     trail.write(trail.read().filter((s) => s !== up && s.id !== up.id));
@@ -269,21 +326,25 @@ export function App() {
   );
 
   return (
-    <div className="xl-root">
+    <div className="xl-root" ref={rootRef}>
       <Excalidraw
         excalidrawAPI={setApi}
         theme={theme}
         name={config.canvasId || 'canvas'}
         UIOptions={UI_OPTIONS}
         aiEnabled={false}
-        validateEmbeddable={(link) => (parseBoardLink(link) ? true : undefined)}
+        validateEmbeddable={(link) => (parseBoardLink(link) || parseMediaLink(link) ? true : undefined)}
         renderEmbeddable={(el, appState) => {
+          const active = appState.activeEmbeddable?.element.id === el.id && appState.activeEmbeddable.state === 'active';
+          const media = parseMediaLink(el.link);
+          if (media) return <MediaCard id={media} active={active} title={(el.customData as { media?: { file?: string } } | undefined)?.media?.file} />;
           const id = parseBoardLink(el.link);
           if (!id) return null;
-          const active = appState.activeEmbeddable?.element.id === el.id && appState.activeEmbeddable.state === 'active';
           return <BoardCard id={id} theme={theme} active={active} onOpen={() => openBoard(id)} />;
         }}
         onLinkOpen={(el, event) => {
+          // A video's link isn't a page; the video itself is the content.
+          if (parseMediaLink(el.link)) return event.preventDefault();
           const id = parseBoardLink(el.link);
           if (!id) return;
           event.preventDefault();

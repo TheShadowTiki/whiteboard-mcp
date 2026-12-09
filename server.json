@@ -7,12 +7,12 @@
     "url": "https://github.com/ansuman-shukla/whiteboard-mcp",
     "source": "github"
   },
-  "version": "0.3.5",
+  "version": "0.3.6",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@ansuman-shukla/whiteboard-mcp",
-      "version": "0.3.5",
+      "version": "0.3.6",
       "transport": {
         "type": "stdio"
       }

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { removeTempDir } from '../helpers/cleanup.js';
 import WebSocket from 'ws';
 import { startDaemon, type Daemon, type DaemonOptions } from '../../src/canvas/daemon.js';
-import type { ExElement, ServerMessage } from '../../src/shared/protocol.js';
+import type { ExElement, MediaEntry, ServerMessage } from '../../src/shared/protocol.js';
+import { gif, mp4 } from '../helpers/media.js';
 
 let root: string;
 let frontendDir: string;
@@ -234,6 +235,74 @@ describe('rest api', () => {
     v.send({ t: 'boards', reqId: 'r7' });
     const list = await v.take('boards', (m) => m.reqId === 'r7');
     expect(list.boards.map((b) => b.id).sort()).toEqual(['deep-dive', 'deep-dive-2', 'old', 'parent']);
+  });
+
+  it('registers media inside a workspace and streams it to viewer pages with Range, ETag and the token', async () => {
+    const d = await start();
+    const ws = join(root, 'ws');
+    mkdirSync(ws);
+    const bytes = mp4({ mdatBytes: 50_000 });
+    writeFileSync(join(ws, 'run.mp4'), bytes);
+    const reg = await apiJson<MediaEntry>(d, '/api/media', { body: { path: join(ws, 'run.mp4'), workspace: ws } });
+    expect(reg.status).toBe(200);
+    expect(reg.body).toMatchObject({ mimeType: 'video/mp4', bytes: bytes.length, width: 1050, height: 630, durationMs: 4100 });
+    const url = `${d.url}/c/any-board/${d.token}/media/${reg.body.id}`;
+
+    const whole = await fetch(url);
+    expect(whole.status).toBe(200);
+    expect(whole.headers.get('content-type')).toBe('video/mp4');
+    expect(whole.headers.get('accept-ranges')).toBe('bytes');
+    expect(Buffer.from(await whole.arrayBuffer()).equals(bytes)).toBe(true);
+
+    const part = await fetch(url, { headers: { Range: 'bytes=100-199' } });
+    expect(part.status).toBe(206);
+    expect(part.headers.get('content-range')).toBe(`bytes 100-199/${bytes.length}`);
+    expect(Buffer.from(await part.arrayBuffer()).equals(bytes.subarray(100, 200))).toBe(true);
+    const tail = await fetch(url, { headers: { Range: 'bytes=-10' } });
+    expect(Buffer.from(await tail.arrayBuffer()).equals(bytes.subarray(-10))).toBe(true);
+    const past = await fetch(url, { headers: { Range: `bytes=${bytes.length}-` } });
+    expect(past.status).toBe(416);
+    expect(past.headers.get('content-range')).toBe(`bytes */${bytes.length}`);
+
+    const etag = whole.headers.get('etag')!;
+    expect((await fetch(url, { headers: { 'If-None-Match': etag } })).status).toBe(304);
+    // A changed file: the stale If-Range gets the whole new file.
+    const changed = mp4({ mdatBytes: 60_000 });
+    writeFileSync(join(ws, 'run.mp4'), changed);
+    const fresh = await fetch(url, { headers: { Range: 'bytes=0-9', 'If-Range': etag } });
+    expect(fresh.status).toBe(200);
+    expect(Number(fresh.headers.get('content-length'))).toBe(changed.length);
+    await fresh.arrayBuffer();
+    const head = await fetch(url, { method: 'HEAD' });
+    expect(head.status).toBe(200);
+    expect(Number(head.headers.get('content-length'))).toBe(changed.length);
+
+    expect((await fetch(`${d.url}/c/any-board/wrong/media/${reg.body.id}`)).status).toBe(401);
+    expect((await fetch(`${d.url}/c/any-board/${d.token}/media/0000000000000000.mp4`)).status).toBe(404);
+    expect((await fetch(`${d.url}/c/any-board/${d.token}/media/..%2F..%2Fsecret.txt`)).status).toBe(400);
+    expect((await api(d, '/api/media', { body: { path: join(ws, 'run.mp4'), workspace: ws }, token: null })).status).toBe(401);
+    expect((await api(d, '/api/media')).status).toBe(405);
+  });
+
+  it('refuses to register files outside the workspace or not video, and stops serving swapped files', async () => {
+    const d = await start();
+    const ws = join(root, 'ws');
+    mkdirSync(ws);
+    writeFileSync(join(root, 'outside.mp4'), mp4());
+    writeFileSync(join(ws, 'notes.txt'), 'hello');
+    const reg = (path: string) => apiJson(d, '/api/media', { body: { path, workspace: ws } });
+    expect(await reg(join(root, 'outside.mp4'))).toMatchObject({ status: 400, body: { error: expect.stringMatching(/outside the workspace/) } });
+    expect(await reg(join(ws, 'notes.txt'))).toMatchObject({ status: 400, body: { error: expect.stringMatching(/not an MP4, WebM or GIF/) } });
+    expect(await reg(join(ws, 'missing.gif'))).toMatchObject({ status: 400 });
+    expect(await reg(join(root, 'secret.txt'))).toMatchObject({ status: 400 });
+
+    writeFileSync(join(ws, 'anim.gif'), gif());
+    const { body } = await reg(join(ws, 'anim.gif'));
+    const url = `${d.url}/c/b/${d.token}/media/${(body as MediaEntry).id}`;
+    expect((await fetch(url)).headers.get('content-type')).toBe('image/gif');
+    unlinkSync(join(ws, 'anim.gif'));
+    symlinkSync(join(root, 'secret.txt'), join(ws, 'anim.gif'));
+    expect((await fetch(url)).status).toBe(404);
   });
 
   it('maps bad input to 400/404/405 with an error body', async () => {

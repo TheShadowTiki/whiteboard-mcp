@@ -52,6 +52,7 @@ Board links go in your in-app browser or preview tool (the editor's or app's bui
 - Spacing: shapes ~160x80, 60-100px gaps, left-to-right for flows, top-down for hierarchies. 2-4 colours, each with a meaning.
 - Sequence diagrams or quick flowcharts: `canvas_mermaid {"definition":"sequenceDiagram\n A->>B: hi"}`.
 - Pictures (plots, screenshots, figures): `canvas_image {"path":"plots/loss.png","id":"loss","x":0,"y":0,"width":800}`; move or resize them later with `canvas_draw` by id.
+- Videos (MP4, WebM, animated GIF inside the workspace: timelapses, simulations): the same `canvas_image`; they play in the board and the human can pause and seek. Add `"poster":"<a frame as PNG>"` when the board will be exported or screenshotted.
 
 ## Without MCP (CLI)
 

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { describeScene } from '../../src/shared/describe.js';
 import { buildElements } from '../../src/shared/elements.js';
 import { boardLink, parseBoardLink, type ExElement } from '../../src/shared/protocol.js';
-import { boardPageUrl, trail } from '../../frontend/src/boardNav.js';
+import { boardAt, boardPageUrl, trail } from '../../frontend/src/boardNav.js';
 import { pickBoard } from '../../frontend/src/NestForm.js';
 import { uniqueBoardId } from '../../src/shared/ids.js';
 import type { CanvasSummary } from '../../src/shared/protocol.js';
@@ -65,6 +65,26 @@ describe('boardPageUrl', () => {
   it('falls back to the direct page when a proxy mounted the page at its root', () => {
     expect(boardPageUrl('child-1', loc('http://localhost:9000/'), 'http://127.0.0.1:47428/c/parent/tok/')).toBe('http://127.0.0.1:47428/c/child-1/tok/');
     expect(boardPageUrl('child-1', loc('http://localhost:9000/'))).toBeUndefined();
+  });
+});
+
+describe('boardAt', () => {
+  const card = (link: string, extra: object = {}) => ({ type: 'embeddable', x: 0, y: 0, width: 200, height: 100, link, ...extra });
+
+  it('finds the nested board under a point, topmost first, skipping deleted cards and other embeds', () => {
+    const els = [card(boardLink('under')), card(boardLink('over'), { x: 100 }), card('media:abc', { x: 150 }), card(boardLink('gone'), { x: 150, isDeleted: true })];
+    expect(boardAt(els, 50, 50)).toBe('under');
+    expect(boardAt(els, 150, 50)).toBe('over');
+    expect(boardAt(els, 280, 50)).toBe('over');
+    expect(boardAt(els, 320, 50)).toBeUndefined();
+    expect(boardAt([{ type: 'rectangle', x: 0, y: 0, width: 10, height: 10, link: boardLink('x') }], 5, 5)).toBeUndefined();
+  });
+
+  it('follows the card rotation', () => {
+    const turned = [card(boardLink('turned'), { angle: Math.PI / 2 })];
+    // Centre (100, 50); turned a quarter, the box spans x 50..150, y -50..150.
+    expect(boardAt(turned, 100, 140)).toBe('turned');
+    expect(boardAt(turned, 10, 50)).toBeUndefined();
   });
 });
 
