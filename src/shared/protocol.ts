@@ -4,6 +4,8 @@
  * frontend bundles it too.
  */
 
+import type { BoardThread, NewThread, Thread, ThreadPost } from './threads.js';
+
 export type Actor = 'agent' | 'human';
 
 /** A complete Excalidraw element as stored by Excalidraw itself (JSON). */
@@ -84,6 +86,8 @@ export interface SavedSummary {
 export interface SavedBoard extends Omit<SavedSummary, 'snippet'> {
   elements: ExElement[];
   files: Record<string, BinaryFile>;
+  /** The board's comment threads when it was saved; loading the copy brings them back to a board that has none. */
+  threads?: Thread[];
 }
 
 export interface ChangeRecord {
@@ -280,6 +284,19 @@ export type ServerMessage =
   | { t: 'nested'; reqId: string; ok: false; error: string }
   /** Answers this viewer's own `boards`: every live board, newest first. */
   | { t: 'boards'; reqId: string; boards: CanvasSummary[] }
+  /** The threads of this board and of the boards nested in it, on connect. */
+  | { t: 'threads'; threads: BoardThread[] }
+  /** A thread of this board or of a board nested in it was opened or changed (by anyone). */
+  | { t: 'thread'; thread: BoardThread }
+  | { t: 'threadRemoved'; board: string; id: string }
+  /** Answers this viewer's own `threadOpen` or `threadPost`. */
+  | { t: 'threadSent'; reqId: string; ok: true; thread: BoardThread }
+  | { t: 'threadSent'; reqId: string; ok: false; error: string }
+  /**
+   * Where this viewer's message in a thread went: `agent` (a session got it now) or `waiting` (no session took it;
+   * the thread stays unread for the agent until one reads it).
+   */
+  | { t: 'threadDelivery'; board: string; id: string; result: 'agent' | 'waiting'; agent?: AgentSession }
   | { t: 'error'; message: string };
 
 /** Messages sent by a browser viewer to the daemon over WebSocket. */
@@ -303,7 +320,12 @@ export type ClientMessage =
   /** A board to nest in this one: an existing `board` id, or a new board titled `title`. Answered with `nested`. */
   | { t: 'nest'; reqId: string; board?: string; title?: string }
   /** Lists live boards to pick one to nest. Answered with `boards`. */
-  | { t: 'boards'; reqId: string };
+  | { t: 'boards'; reqId: string }
+  /** Opens a thread on this board. Answered with `threadSent`, then `threadDelivery`. */
+  | ({ t: 'threadOpen'; reqId: string } & NewThread)
+  /** A message, status, tags or read mark on a thread of this board, or of `board` (one nested in it). Answered with `threadSent`. */
+  | ({ t: 'threadPost'; reqId: string; board?: string; id: string } & ThreadPost)
+  | { t: 'threadRemove'; board?: string; id: string };
 
 /** What an agent session says about itself, so the human can tell sessions apart in the picker. */
 export interface AgentIdentity {
@@ -328,7 +350,12 @@ export type AgentMessage =
   | { t: 'active'; board: string }
   | { t: 'delivered'; reqId: string; ok: boolean; error?: string };
 
-export type ServerAgentMessage = { t: 'handoff'; reqId: string; canvasId: string; title: string; at: number } & Handoff;
+export type ServerAgentMessage =
+  | ({ t: 'handoff'; reqId: string; canvasId: string; title: string; at: number } & Handoff)
+  /** The human wrote in a thread (opened it or replied); the agent link reads the thread and tells the session. */
+  | { t: 'thread'; reqId: string; canvasId: string; title: string; at: number; thread: string };
+export type AgentHandoff = Extract<ServerAgentMessage, { t: 'handoff' }>;
+export type AgentThreadNotice = Extract<ServerAgentMessage, { t: 'thread' }>;
 
 /**
  * Panel hosts (IDE extensions that show boards beside the chat) connect to `API.hostWs`.
@@ -372,6 +399,10 @@ export const API = {
   search: (q = '', workspace = '', limit?: number) => `/api/search?${new URLSearchParams({ q, workspace, ...(limit ? { limit: String(limit) } : {}) })}`,
   hostWs: '/ws/host',
   agentWs: '/ws/agent',
+  /** A board's threads: GET (`tree=1` adds its nested boards'), POST a NewThread (with `actor`). */
+  threads: (id: string, tree = false) => `/api/canvases/${encodeURIComponent(id)}/threads${tree ? '?tree=1' : ''}`,
+  /** One thread: GET; POST a ThreadPost (with `actor`); DELETE. */
+  thread: (id: string, thread: string) => `/api/canvases/${encodeURIComponent(id)}/threads/${encodeURIComponent(thread)}`,
   /** The global list: GET, POST a NewPreference. */
   preferences: '/api/preferences',
   /** One preference: PATCH `{ everywhere?, text? }`, DELETE. */

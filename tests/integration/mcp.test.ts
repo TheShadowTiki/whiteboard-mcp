@@ -114,13 +114,13 @@ describe('MCP server over stdio (SDK client)', () => {
     client = await connect();
   });
 
-  it('negotiates and lists the thirteen tools', async () => {
+  it('negotiates and lists the fourteen tools', async () => {
     expect(client.getServerVersion()?.name).toBe('whiteboard-mcp');
     expect(client.getInstructions()?.length).toBeLessThanOrEqual(700);
     expect(client.getInstructions()).toContain('open the exact board URL they give you, path included, in your in-app browser or preview tool');
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual(
-      ['canvas_delete', 'canvas_draw', 'canvas_export', 'canvas_focus', 'canvas_guide', 'canvas_image', 'canvas_mermaid', 'canvas_open', 'canvas_preferences', 'canvas_read', 'canvas_save', 'canvas_screenshot', 'canvas_search'].sort(),
+      ['canvas_delete', 'canvas_draw', 'canvas_export', 'canvas_focus', 'canvas_guide', 'canvas_image', 'canvas_mermaid', 'canvas_open', 'canvas_preferences', 'canvas_read', 'canvas_save', 'canvas_screenshot', 'canvas_search', 'canvas_threads'].sort(),
     );
   });
 
@@ -822,7 +822,7 @@ describe('daemon start when the agent app connects', () => {
     writeFileSync(hang, 'setTimeout(() => {}, 4000);\n');
     const started = Date.now();
     const client = await connect({ env: await isolated({ WHITEBOARD_ENTRY: hang }) });
-    expect((await client.listTools()).tools).toHaveLength(13);
+    expect((await client.listTools()).tools).toHaveLength(14);
     expect(Date.now() - started).toBeLessThan(5000);
   });
 
@@ -830,7 +830,7 @@ describe('daemon start when the agent app connects', () => {
     const e = await isolated({ WHITEBOARD_ENTRY: eperm });
     const client = await connect({ env: e });
     await until(() => readLog(e.WHITEBOARD_HOME).includes('listen failed'));
-    expect((await client.listTools()).tools).toHaveLength(13);
+    expect((await client.listTools()).tools).toHaveLength(14);
     const { text, result } = await call(client, 'canvas_open', { title: 'Sandboxed' });
     expect(result.isError).toBe(true);
     expect(text).toMatch(/not permitted here, probably a sandbox/);
@@ -1010,5 +1010,49 @@ describe('board preferences for the agent', () => {
     await restJson('POST', `/api/canvases/${board}/preferences`, { id: 'answer-questions-in-chat', active: false });
     expect((await call(client, 'canvas_read')).text).toContain('Board preferences: none are on for this board now.');
     await restJson('DELETE', '/api/preferences/answer-questions-in-chat');
+  });
+});
+
+describe('comment threads', () => {
+  it('lists, reads and answers what the human asked, opens parked items, and exports them as markdown', async () => {
+    const client = await connect({ env: { WHITEBOARD_CHAT_ID: 'threads-chat' } });
+    const open = await call(client, 'canvas_open', { title: 'Step 3 threads' });
+    const board = /\[([a-z0-9-]+)\]/.exec(open.text)![1]!;
+    await call(client, 'canvas_draw', { elements: [{ id: 'mk', type: 'rectangle', x: 0, y: 0, label: 'meta-learning' }] });
+    expect((await call(client, 'canvas_threads')).text).toMatch(/No threads on \[/);
+
+    await rest(`/api/canvases/${board}/threads`, { text: 'how big is a batch, compared to an episode?', ids: ['mk'], actor: 'human' });
+    const draw = await call(client, 'canvas_draw', { elements: [{ id: 'x', type: 'ellipse', x: 400, y: 0 }] });
+    expect(draw.text).toContain("⚑ The human wrote in 1 thread you haven't read (t1): canvas_threads.");
+    expect((await call(client, 'canvas_read')).text).toContain('1 comment thread waiting for you (t1): canvas_threads.');
+
+    const list = await call(client, 'canvas_threads', { action: 'list' });
+    expect(list.text).toMatch(/- t1 open · 1 new · "how big is a batch, compared to an episode\?"/);
+    const read = await call(client, 'canvas_threads', { action: 'read', thread: 't1' });
+    expect(read.text).toMatch(/Thread t1 .* open · 1 message\.\nPinned to 1 element:\n.*meta-learning[\s\S]*human: how big/);
+    const after = await call(client, 'canvas_draw', { elements: [{ id: 'x', x: 420 }] });
+    expect(after.text).not.toContain('thread');
+
+    const reply = await call(client, 'canvas_threads', { action: 'reply', thread: 't1', text: '32 episodes per batch.' });
+    expect(reply.text).toBe('Replied in t1 "how big is a batch, compared to an episode?": now answered. The human sees it on the board.');
+    const parked = await call(client, 'canvas_threads', { action: 'open', text: 'P6: why the paths skirt the basin edge; resolve with a run at lr/2.', title: 'P6 basin edge', tags: ['P6', 'due: step 3'], ids: ['mk'] });
+    expect(parked.text).toMatch(/^Opened t2 "P6 basin edge" \(working\)/);
+    expect((await call(client, 'canvas_threads', { action: 'status', board, thread: `${board}/t2`, status: 'resolved' })).text).toContain('now resolved');
+    const all = await call(client, 'canvas_threads', { all: true });
+    expect(all.text).toMatch(/- t1 answered[\s\S]*- t2 resolved/);
+    expect((await call(client, 'canvas_threads')).text).not.toContain('t2');
+
+    const bad = await call(client, 'canvas_threads', { action: 'reply', thread: 't1' });
+    expect(bad.result.isError).toBe(true);
+    expect(bad.text).toBe('reply needs text.');
+    expect((await call(client, 'canvas_threads', { action: 'read', thread: 't9' })).text).toMatch(/not found|no thread/);
+
+    const md = await call(client, 'canvas_export', { path: 'out/threads.md' });
+    expect(md.text).toMatch(/Wrote .*threads\.md \(2 threads\)/);
+    const text = readFileSync(join(workspace, 'out', 'threads.md'), 'utf8');
+    expect(text).toContain(`## ${board}/t2: P6 basin edge`);
+    const ex = await call(client, 'canvas_export', { path: 'out/with-threads.excalidraw' });
+    expect(ex.text).toContain('2 threads');
+    expect(JSON.parse(readFileSync(join(workspace, 'out', 'with-threads.excalidraw'), 'utf8')).threads).toHaveLength(2);
   });
 });

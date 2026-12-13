@@ -14,6 +14,8 @@ import { parseBoardLink, type BoardPreference, type ElementMedia, type CanvasSum
 import { editorWindow, type EditorWindow } from './editor.js';
 import { closestBoards, findBoard, whereFrom } from './find.js';
 import { GUIDE } from './guide.js';
+import { THREAD_STATUSES, unreadBy, type BoardThread, type NewThread } from '../shared/threads.js';
+import { formatThread, sortThreads, threadLine, threadsMarkdown, threadsWaiting } from './threadText.js';
 import { uniqueBoardId } from '../shared/ids.js';
 import { openViewer } from './open.js';
 import { stripNulls, validate, type Schema } from './schema.js';
@@ -399,9 +401,11 @@ export async function humanActivityLine(ctx: ChatContext): Promise<string | unde
   if (ch.full && since > 0) return '⚑ The canvas changed a lot since your last canvas_read; call canvas_read to catch up.';
   const changed = humanTouched(ch).size;
   const notes = unreadNotes(ch, since).length;
-  if (!changed && !notes) return undefined;
+  const unread = (await client.threads(ref.id, true).catch(() => [] as BoardThread[])).filter((t) => t.status !== 'resolved' && unreadBy(t, 'agent') > 0);
+  const threads = unread.length > 0 && `⚑ The human wrote in ${plural(unread.length, 'thread')} you haven't read (${unread.slice(0, 6).map((t) => (t.board === ref.id ? t.id : `${t.board}/${t.id}`)).join(', ')}): canvas_threads.`;
+  if (!changed && !notes) return threads || undefined;
   const parts = [changed && `changed ${plural(changed, 'element')}`, notes && `left ${plural(notes, 'note')}`].filter(Boolean);
-  return `⚑ The human ${parts.join(' and ')} since your last canvas_read.`;
+  return text(`⚑ The human ${parts.join(' and ')} since your last canvas_read.`, threads);
 }
 
 function allowedExportRoots(workspace: string): string[] {
@@ -651,7 +655,61 @@ export const TOOLS: Tool[] = [
         await nestedBoards(client, snap.elements),
         human ? `Human changes since your last read:\n${human}` : 'No human changes since your last read.',
         notes.length > 0 && `Notes from the human:\n${notes.map((n) => `- ${n.text}`).join('\n')}`,
+        threadsWaiting(await client.threads(ref.id, true).catch(() => [] as BoardThread[])),
       );
+    },
+  },
+  {
+    name: 'canvas_threads',
+    description: 'Comment threads pinned to board spots: list (default: needing you), read, reply in the thread (not only chat), open one per parked question, status.',
+    inputSchema: obj({
+      action: { type: 'string', enum: ['list', 'read', 'reply', 'open', 'status'], description: 'Default list' },
+      thread: str('e.g. t3'),
+      board: str("Default this chat's"),
+      text: str('reply/open'),
+      status: { type: 'string', enum: [...THREAD_STATUSES], description: 'reply: default answered; working = still on it' },
+      title: str('open'),
+      ids: ids('open: pin to these elements'),
+      tags: { type: 'array', items: { type: 'string' }, description: 'e.g. P6' },
+      all: bool('list: resolved too'),
+    }),
+    quiet: true,
+    async run(args, ctx) {
+      const client = await ctx.connect();
+      const action = (args.action as string | undefined) ?? 'list';
+      let board = (args.board as string | undefined)?.trim();
+      let thread = (args.thread as string | undefined)?.trim();
+      // "board/t3", as lists of nested boards name them.
+      if (thread?.includes('/')) [board, thread] = [thread.slice(0, thread.lastIndexOf('/')), thread.slice(thread.lastIndexOf('/') + 1)];
+      const here = board || (await ctx.canvas()).ref.id;
+      const pick = <K extends string>(keys: readonly K[]) => Object.fromEntries(keys.filter((k) => args[k] !== undefined).map((k) => [k, args[k]]));
+      const need = () => {
+        if (!thread) throw new ToolError(`${action} needs thread (see canvas_threads list).`);
+        return thread;
+      };
+      if (action === 'list') {
+        const all = sortThreads(await client.threads(here, true));
+        const shown = args.all ? all : all.filter((t) => t.status !== 'resolved');
+        const hidden = all.length - shown.length;
+        if (!shown.length) return `No ${hidden ? 'unresolved ' : ''}threads on [${here}]${hidden ? ` (${hidden} resolved; all:true lists them)` : ''}. Open one with canvas_threads {action:"open", text, ids}.`;
+        return text(`Threads on [${here}] and its nested boards, those needing you first${hidden ? ` (${hidden} resolved hidden)` : ''}:`, ...shown.map((t) => threadLine(t, here)));
+      }
+      if (action === 'read') {
+        const t = await client.postThread(here, need(), { seen: true });
+        return formatThread(t, (await client.snapshot(t.board)).elements);
+      }
+      if (action === 'reply' || action === 'status') {
+        if (action === 'reply' && !args.text) throw new ToolError('reply needs text.');
+        if (action === 'status' && !args.status && !args.tags) throw new ToolError('status needs status or tags.');
+        const t = await client.postThread(here, need(), pick(['text', 'status', 'tags']));
+        return `${action === 'reply' ? 'Replied in' : 'Updated'} ${t.id} "${t.title}": now ${t.status}. The human sees it on the board.`;
+      }
+      if (action === 'open') {
+        if (!args.text) throw new ToolError('open needs text: the question, and what would resolve it and how.');
+        const t = await client.openThread(here, pick(['text', 'title', 'tags', 'status', 'ids']) as unknown as NewThread);
+        return `Opened ${t.id} "${t.title}" (${t.status}) on [${here}]. Reply in it with canvas_threads {action:"reply", thread:"${t.id}"} as it progresses.`;
+      }
+      throw new ToolError('action must be list, read, reply, open or status.');
     },
   },
   {
@@ -789,23 +847,30 @@ export const TOOLS: Tool[] = [
   },
   {
     name: 'canvas_export',
-    description: 'Save the board to a file: .excalidraw JSON (default) or PNG. Relative paths resolve against the workspace.',
-    inputSchema: obj({ path: str('File path inside the workspace or temp dir'), format: { type: 'string', enum: ['excalidraw', 'png'], description: 'Default from extension, else excalidraw' } }, ['path']),
+    description: 'Save the board to a file: .excalidraw JSON (default), PNG, or threads as markdown (.md). Relative paths resolve against the workspace.',
+    inputSchema: obj({ path: str('File path inside the workspace or temp dir'), format: { type: 'string', enum: ['excalidraw', 'png', 'threads'], description: 'Default from extension, else excalidraw' } }, ['path']),
     async run(args, ctx) {
       await ctx.session.ready();
       const path = args.path as string;
-      const format = (args.format as string | undefined) ?? (extname(path).toLowerCase() === '.png' ? 'png' : 'excalidraw');
-      const target = resolveExportPath(path, ctx.session.workspace, format === 'png' ? '.png' : '.excalidraw');
+      const ext = extname(path).toLowerCase();
+      const format = (args.format as string | undefined) ?? (ext === '.png' ? 'png' : ext === '.md' ? 'threads' : 'excalidraw');
+      const target = resolveExportPath(path, ctx.session.workspace, format === 'png' ? '.png' : format === 'threads' ? '.md' : '.excalidraw');
       if (format === 'png') {
         const { result } = await viewerRequest<ScreenshotResult>(ctx, 'screenshot', {});
         writeFileSync(target, Buffer.from(result.base64, 'base64'));
         return `Wrote ${target} (${result.width}×${result.height}px PNG).`;
       }
       const { client, ref } = await ctx.canvas();
-      const snap = await client.snapshot(ref.id);
-      const doc = { type: 'excalidraw', version: 2, source: 'whiteboard-mcp', elements: snap.elements, appState: { viewBackgroundColor: '#ffffff' }, files: snap.files };
+      const [snap, threads] = await Promise.all([client.snapshot(ref.id), client.threads(ref.id, true)]);
+      if (format === 'threads') {
+        writeFileSync(target, threadsMarkdown(snap.title, threads));
+        return `Wrote ${target} (${plural(threads.length, 'thread')}).`;
+      }
+      // Excalidraw ignores keys it doesn't know, so the discussion travels with the scene.
+      const own = threads.filter((t) => t.board === ref.id);
+      const doc = { type: 'excalidraw', version: 2, source: 'whiteboard-mcp', elements: snap.elements, appState: { viewBackgroundColor: '#ffffff' }, files: snap.files, ...(own.length ? { threads: own } : {}) };
       writeFileSync(target, `${JSON.stringify(doc, null, 2)}\n`);
-      return `Wrote ${target} (${plural(snap.elements.length, 'element')}).`;
+      return `Wrote ${target} (${plural(snap.elements.length, 'element')}${own.length ? `, ${plural(own.length, 'thread')}` : ''}).`;
     },
   },
   {

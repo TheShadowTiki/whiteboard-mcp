@@ -6,9 +6,11 @@
 import { existsSync } from 'node:fs';
 import WebSocket from 'ws';
 import type { CanvasClient } from '../canvas/client.js';
-import { API, type AgentMessage, type ServerAgentMessage } from '../shared/protocol.js';
+import { API, type AgentHandoff, type AgentMessage } from '../shared/protocol.js';
 import { parseHandoff } from '../shared/handoff.js';
 import { formatHandoff } from './handoffMessage.js';
+import { formatThreadNotice } from './threadText.js';
+import { THREAD_ID_PATTERN } from '../shared/threads.js';
 import { deliver as deliverToInbox, type Inbox } from './inbox.js';
 import { sessionFromEnv, SessionNamer, type SessionIdentity } from './sessionName.js';
 
@@ -197,10 +199,11 @@ export class AgentLink {
     } catch {
       return;
     }
-    if (!isObject(msg) || msg.t !== 'handoff' || typeof msg.reqId !== 'string' || typeof msg.canvasId !== 'string') return;
+    if (!isObject(msg) || (msg.t !== 'handoff' && msg.t !== 'thread') || typeof msg.reqId !== 'string' || typeof msg.canvasId !== 'string') return;
     const reqId = msg.reqId;
+    if (msg.t === 'thread') return this.onThread(client, reqId, msg.canvasId, msg.thread);
     try {
-      const handoff: ServerAgentMessage = {
+      const handoff: AgentHandoff = {
         t: 'handoff',
         reqId,
         canvasId: msg.canvasId,
@@ -214,6 +217,24 @@ export class AgentLink {
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       debug(`agent link: handoff not delivered: ${error}`);
+      this.send({ t: 'delivered', reqId, ok: false, error });
+    }
+  }
+
+  /** The human wrote in a thread: tells the session what, where, and how to answer in the thread. */
+  private async onThread(client: CanvasClient, reqId: string, board: string, threadId: unknown): Promise<void> {
+    try {
+      if (typeof threadId !== 'string' || !THREAD_ID_PATTERN.test(threadId)) throw new Error('invalid thread id');
+      const [thread, snap, others, prefs] = await withTimeout(
+        Promise.all([client.thread(board, threadId), client.snapshot(board), client.threads(board), client.boardPreferences(board).catch(() => [])]),
+        SNAPSHOT_TIMEOUT_MS,
+        'reading the thread',
+      );
+      await (this.opts.deliver ?? deliverToInbox)(this.opts.inbox, formatThreadNotice(thread, snap.elements, others, prefs));
+      this.send({ t: 'delivered', reqId, ok: true });
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      debug(`agent link: thread message not delivered: ${error}`);
       this.send({ t: 'delivered', reqId, ok: false, error });
     }
   }

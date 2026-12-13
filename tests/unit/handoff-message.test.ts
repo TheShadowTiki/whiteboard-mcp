@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { formatHandoff } from '../../src/mcp/handoffMessage.js';
 import { buildElements } from '../../src/shared/elements.js';
-import type { ExElement, ServerAgentMessage } from '../../src/shared/protocol.js';
+import type { ExElement, AgentHandoff } from '../../src/shared/protocol.js';
 
 function seeded(seed = 1): () => number {
   let s = seed;
@@ -20,7 +20,7 @@ function scene(): ExElement[] {
   ).elements;
 }
 
-const msg = (over: Partial<ServerAgentMessage>): ServerAgentMessage => ({ t: 'handoff', reqId: 'r', canvasId: 'board-1', title: 'Plan', at: 1, ids: [], ...over });
+const msg = (over: Partial<AgentHandoff>): AgentHandoff => ({ t: 'handoff', reqId: 'r', canvasId: 'board-1', title: 'Plan', at: 1, ids: [], ...over });
 
 describe('formatHandoff', () => {
   it('describes a region with the elements touching it and how to look at it', () => {

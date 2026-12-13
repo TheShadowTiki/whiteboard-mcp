@@ -430,3 +430,51 @@ describe('board metadata', () => {
     expect(() => s.ensure('b3', { chat: 42 as unknown as string })).toThrow(ValidationError);
   });
 });
+
+describe('threads', () => {
+  it('persist with the board, keep their numbers after a delete, and survive clearing the scene', () => {
+    const s = makeStore();
+    s.ensure('c1');
+    s.apply('c1', [el('mk')], 'agent');
+    const t1 = s.openThread('c1', { text: 'how big is a batch?', ids: ['mk'] }, 'human');
+    const t2 = s.openThread('c1', { text: 'P6: basin edge', tags: ['P6'] }, 'agent');
+    expect([t1.id, t2.id]).toEqual(['t1', 't2']);
+    s.removeThread('c1', 't2');
+    s.clear('c1', 'human');
+    const { thread, changed } = s.postThread('c1', 't1', { text: '32 episodes per batch.' }, 'agent');
+    expect(changed).toBe(true);
+    expect(thread.status).toBe('answered');
+    s.close();
+
+    const again = makeStore();
+    expect(again.threads('c1').map((t) => [t.id, t.status, t.messages.length])).toEqual([['t1', 'answered', 2]]);
+    expect(again.openThread('c1', { text: 'next' }, 'human').id).toBe('t3');
+    again.flush();
+    expect(readCanvasFile('c1').threadSeq).toBe(4);
+  });
+
+  it('returns copies, so callers cannot change the stored thread', () => {
+    const s = makeStore();
+    s.ensure('c1');
+    s.openThread('c1', { text: 'q' }, 'human');
+    s.thread('c1', 't1').messages.push({ author: 'agent', text: 'sneaky', at: 1 });
+    expect(s.thread('c1', 't1').messages).toHaveLength(1);
+  });
+
+  it('reports bad input as a validation error and unknown threads as not found', () => {
+    const s = makeStore();
+    s.ensure('c1');
+    expect(() => s.openThread('c1', { text: '' }, 'human')).toThrow(ValidationError);
+    expect(() => s.postThread('c1', 't9', { text: 'x' }, 'human')).toThrow(NotFoundError);
+    s.openThread('c1', { text: 'q' }, 'human');
+    expect(() => s.postThread('c1', 't1', { status: 'done' }, 'human')).toThrow(ValidationError);
+    expect(() => s.threads('nope')).toThrow(NotFoundError);
+  });
+
+  it('a board without threads writes no thread fields', () => {
+    const s = makeStore();
+    s.ensure('c1');
+    s.flush();
+    expect(readCanvasFile('c1')).not.toHaveProperty('threads');
+  });
+});

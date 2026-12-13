@@ -19,6 +19,8 @@ interface Props {
   targets: AgentTargets;
   /** A session's key, or null for auto. Returns false when offline. */
   onPickAgent(key: string | null): boolean;
+  /** Comment threads: how many are active, how many have an answer not read yet, and the panel's toggle. */
+  threads: { active: number; unread: number; open: boolean; onToggle(): void };
 }
 
 const LABELS: Record<LinkStatus, string> = {
@@ -41,8 +43,9 @@ const NOTE = 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z';
 const SLIDERS = 'M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4';
 const SEND = 'M5 12h13M13 6l6 6-6 6';
 const PIN = 'M9 4h6l-1 6 3 3H7l3-3-1-6zM12 13v7';
+const THREADS = 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2zM8 9h8M8 13h5';
 
-export function StatusPill({ status, viewers, follow, onToggleFollow, onNote, preferences, onSetPreference, onAddPreference, targets, onPickAgent }: Props) {
+export function StatusPill({ status, viewers, follow, onToggleFollow, onNote, preferences, onSetPreference, onAddPreference, targets, onPickAgent, threads }: Props) {
   const [panel, setPanel] = useState<'note' | 'prefs' | 'agents' | null>(null);
   const open = panel === 'note';
   const setOpen = (next: boolean | ((was: boolean) => boolean)) => setPanel((cur) => ((typeof next === 'function' ? next(cur === 'note') : next) ? 'note' : null));
@@ -128,6 +131,17 @@ export function StatusPill({ status, viewers, follow, onToggleFollow, onNote, pr
         >
           <Icon d={target.pinned ? PIN : SEND} />
           <span className="xl-target-name">{targetName ?? 'no session'}</span>
+        </button>
+        <button
+          type="button"
+          className={`xl-btn xl-threads-btn${threads.unread ? ' has-unread' : ''}`}
+          aria-pressed={threads.open}
+          onClick={threads.onToggle}
+          title={threads.unread ? `${threads.unread} thread${threads.unread === 1 ? '' : 's'} with an answer you haven't read` : `Comment threads on this board (${threads.active} active)`}
+          data-testid="threads-toggle"
+        >
+          <Icon d={THREADS} />
+          {(threads.unread || threads.active) > 0 && <span className="xl-btn-count">{threads.unread || threads.active}</span>}
         </button>
         <button type="button" className="xl-btn" aria-expanded={open} onClick={() => setOpen((o) => !o)} title="Note to agent">
           <Icon d={NOTE} />

@@ -625,3 +625,263 @@ html[data-theme='dark'] .xl-prefs-form select {
   text-align: center;
   border: 1px dashed #adb5bd;
 }
+
+/* Comment threads: markers on the board, the panel beside it, and the button that opens it. */
+.xl-btn.xl-threads-btn.has-unread {
+  color: #fff;
+  background: #2f9e44;
+}
+.xl-marker {
+  position: fixed;
+  z-index: 2;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  transform: translate(-30%, -70%);
+  border: 2px solid #fff;
+  border-radius: 11px 11px 11px 2px;
+  color: #fff;
+  font: 700 11px/18px var(--ui-font, system-ui, sans-serif);
+  text-align: center;
+  cursor: pointer;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
+}
+.xl-marker--open {
+  background: #f08c00;
+}
+.xl-marker--working {
+  background: #1971c2;
+}
+.xl-marker--answered {
+  background: #2f9e44;
+}
+.xl-marker--resolved {
+  background: #868e96;
+}
+.xl-marker.is-unread {
+  box-shadow: 0 0 0 3px rgba(47, 158, 68, 0.45), 0 1px 4px rgba(0, 0, 0, 0.3);
+}
+.xl-marker.is-selected {
+  outline: 2px solid #6965db;
+  outline-offset: 2px;
+}
+.xl-threads {
+  position: fixed;
+  z-index: 5;
+  top: 64px;
+  right: 12px;
+  bottom: 64px;
+  width: min(360px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  padding: 10px;
+  box-sizing: border-box;
+  border-radius: 10px;
+  background: var(--island-bg-color, #fff);
+  box-shadow: var(--shadow-island, 0 2px 10px rgba(0, 0, 0, 0.2));
+  font: 13px var(--ui-font, system-ui, sans-serif);
+  color: var(--text-primary-color, #1b1b1f);
+}
+html[data-theme='dark'] .xl-threads {
+  background: #232329;
+  color: #e3e3e8;
+}
+.xl-threads-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.xl-threads-head > :last-child {
+  margin-left: auto;
+}
+.xl-threads-back {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: 600 13px var(--ui-font, system-ui, sans-serif);
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.xl-threads-filter {
+  display: inline-flex;
+  gap: 2px;
+}
+.xl-threads-filter button {
+  border: 0;
+  border-radius: 999px;
+  padding: 2px 8px;
+  background: transparent;
+  color: inherit;
+  font: 12px var(--ui-font, system-ui, sans-serif);
+  cursor: pointer;
+}
+.xl-threads-filter button[aria-pressed='true'] {
+  color: var(--color-primary, #6965db);
+  background: var(--color-surface-primary-container, rgba(105, 101, 219, 0.12));
+}
+.xl-threads-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+}
+.xl-thread-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 8px;
+  width: 100%;
+  padding: 8px 4px;
+  border: 0;
+  border-bottom: 1px solid var(--default-border-color, #eee);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.xl-thread-row:hover {
+  background: var(--button-hover-bg, rgba(0, 0, 0, 0.04));
+}
+.xl-thread-row .xl-thread-meta {
+  grid-column: 1 / -1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.xl-thread-row.is-unread .xl-thread-title {
+  font-weight: 600;
+}
+.xl-thread-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.xl-thread-id {
+  opacity: 0.6;
+  font-variant-numeric: tabular-nums;
+}
+.xl-thread-meta {
+  font-size: 12px;
+  opacity: 0.75;
+}
+.xl-unread {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-left: 6px;
+  border-radius: 50%;
+  background: #2f9e44;
+  vertical-align: middle;
+}
+.xl-chip {
+  align-self: start;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: #fff;
+  font: 600 11px/16px var(--ui-font, system-ui, sans-serif);
+  white-space: nowrap;
+}
+.xl-chip--open {
+  background: #f08c00;
+}
+.xl-chip--working {
+  background: #1971c2;
+}
+.xl-chip--answered {
+  background: #2f9e44;
+}
+.xl-chip--resolved {
+  background: #868e96;
+}
+.xl-thread {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+.xl-thread-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.xl-thread-heading {
+  font-size: 14px;
+}
+.xl-thread-top + .xl-thread-meta {
+  margin: 4px 0 8px;
+}
+.xl-thread-messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 2px;
+}
+.xl-msg {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(240, 140, 0, 0.1);
+}
+.xl-msg--agent {
+  background: rgba(105, 101, 219, 0.1);
+}
+.xl-msg-who {
+  margin-bottom: 2px;
+  font-weight: 600;
+  font-size: 12px;
+}
+.xl-msg-who span {
+  font-weight: 400;
+  opacity: 0.6;
+}
+.xl-msg-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.xl-msg-file {
+  margin-top: 4px;
+  font-size: 12px;
+  opacity: 0.8;
+  overflow-wrap: anywhere;
+}
+.xl-thread-reply {
+  margin-top: 8px;
+}
+.xl-thread-reply textarea,
+.xl-handoff--comment textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid var(--default-border-color, #ddd);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: 13px var(--ui-font, system-ui, sans-serif);
+  resize: vertical;
+}
+.xl-handoff--comment {
+  flex-direction: column;
+  align-items: flex-end;
+  width: min(340px, calc(100vw - 16px));
+}
+html[data-theme='dark'] .xl-thread-reply textarea,
+html[data-theme='dark'] .xl-handoff--comment textarea {
+  background: #121212;
+  border-color: #3d3d44;
+  color: #e3e3e8;
+}
+.xl-thread-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.xl-thread-actions .xl-send {
+  margin-left: auto;
+}
+.xl-thread-delete {
+  opacity: 0.7;
+}

@@ -7,18 +7,19 @@
 | `canvas_open` | Show this chat's board, give it a title, open another chat's board (this project first, then any folder), or load a saved copy |
 | `canvas_draw` | Create or update shapes, text, labelled arrows bound to shapes, frames |
 | `canvas_read` | Describe the board (or one area of it), plus what you changed and noted since the agent last looked |
+| `canvas_threads` | Comment threads pinned to spots on the board: list what needs the agent, read one, reply in it, open one, set its status (below) |
 | `canvas_focus` | Scroll your view to some elements and pulse a highlight around them |
 | `canvas_screenshot` | PNG of the board, some elements, or exactly one area, so the agent can check its layout |
 | `canvas_mermaid` | Turn a Mermaid diagram into hand-drawn elements |
 | `canvas_image` | Put a picture from a file (PNG, JPEG, GIF, WebP, SVG: a plot, screenshot, figure) on the board, or a video (MP4, WebM, animated GIF: a training timelapse, a simulation) that plays in the board and that the human can pause and seek. Videos stay on disk inside the workspace; `poster` gives exports and screenshots a picture to show instead |
 | `canvas_delete` | Delete elements, or clear the board |
-| `canvas_export` | Save the board as `.excalidraw` or `.png` in your project |
+| `canvas_export` | Save the board as `.excalidraw` or `.png` in your project, or its threads as markdown (`.md`) |
 | `canvas_save` | Save a frozen copy of the board to your library, so later chats can find it |
 | `canvas_search` | Find other chats' boards and saved copies, in every folder, by name or the text on them |
 | `canvas_preferences` | List, add, turn on or off, and remove your board preferences (below) |
 | `canvas_guide` | Short guide for the agent on explaining well (layout, colours, sizes) |
 
-Every tool result also tells the agent when you've changed something since its last `canvas_read`.
+Every tool result also tells the agent when you've changed something since its last `canvas_read`, or written in a thread it hasn't read.
 
 ## When you draw back
 
@@ -72,6 +73,17 @@ A pick holds for that browser tab only, and the pill shows a pin while it does. 
 A session drops off the list when its inbox is gone or the agent app that started its MCP server has exited, so a server left behind by a closed chat can't take what you send. Names are read from Claude Code's session transcript (`~/.claude/projects/…/<session id>.jsonl`), whose format isn't documented; if it changes, sessions show their folder instead.
 
 Right-clicking does nothing while a drawing tool is active (Excalidraw's own behaviour): press V for the selection tool first.
+
+## Comment threads
+
+When you have several questions at once, ask each one where it belongs and keep its conversation there. Right-click a shape, a selection or a marked area and press **Comment…**: a thread opens, pinned to that spot, with a numbered marker that follows the shape when it moves. The agent session on the board is told at once (as with Send to agent) and answers in the thread, so you don't have to scroll a chat to find which answer goes with which question.
+
+- **Status at a glance.** Each thread is **open** (waiting for the agent, orange), **agent working** (blue: the agent, a subagent or a run is on it), **answered** (green: waiting for you), or **resolved** (grey, hidden unless you show all). A reply from you reopens it.
+- **The threads button** in the footer opens the panel beside the board: this board's threads first, then those of boards nested in it, with unread answers marked. The button turns green with the count of threads whose answer you haven't read. Click a thread or its marker to read and reply; **Show on board** brings its spot into view, **Open its board** goes to the nested board it is on.
+- **Parked items.** The agent opens threads too (`canvas_threads {action:"open"}`), one per question that needs more than a reply: what would settle it and how (a discussion, a research subagent, a new run). It sets the thread to working while that runs; a subagent can answer in the same thread with `whiteboard-mcp call canvas_threads '{"action":"reply","board":"<id>","thread":"t3","text":"…"}'`.
+- **Kept with the board.** Threads live in the board's file, travel with saved copies (loading one brings them back to a board with none), are included in `.excalidraw` exports, and `canvas_export {path:"notes/threads.md"}` writes them as markdown for a log or ledger to link to.
+
+When no session takes a thread message (no agent on the board, another agent app), nothing is lost: the thread stays unread for the agent, and every tool result tells it so until it reads it. Limits: 200 threads per board, 200 messages per thread, 4000 characters per message.
 
 ## Mermaid
 
